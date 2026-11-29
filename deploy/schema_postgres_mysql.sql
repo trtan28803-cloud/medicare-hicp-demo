@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS users (
     birth_year INTEGER NOT NULL DEFAULT 1990,
     phone VARCHAR(32) NOT NULL DEFAULT '',
     address VARCHAR(255) NOT NULL DEFAULT '',
+    email VARCHAR(120) NOT NULL DEFAULT '',
     linked_patient_id VARCHAR(32) DEFAULT NULL,
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at VARCHAR(32) NOT NULL,

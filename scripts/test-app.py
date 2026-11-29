@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 
+import base64
 import http.client
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import time
 from datetime import date, timedelta
+from email import message_from_bytes, policy
 from pathlib import Path
 
 # Ngày đặt lịch luôn là "ngày mai" để không phụ thuộc thời điểm chạy test
@@ -38,7 +41,16 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         HICP_PASS_DOCTOR=password,
         HICP_PASS_NURSE=password,
         HICP_PASS_PATIENT=password,
+        HICP_MAIL_OUTBOX=str(data_dir / "outbox"),
+        HICP_OTP_RESEND_SECONDS="60",
+        HICP_PHI_KEY_FILE="",
     )
+
+    def outbox():
+        """Các thư app đã 'gửi' (ghi ra file khi kiểm thử), cũ trước mới sau: (người nhận, tiêu đề, nội dung)."""
+        files = sorted((data_dir / "outbox").glob("*.eml"))
+        mails = [message_from_bytes(f.read_bytes(), policy=policy.default) for f in files]
+        return [(str(m["To"]), str(m["Subject"]), m.get_content()) for m in mails]
 
     def request(path, method="GET", body=None, cookie=None, csrf=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -124,9 +136,19 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         # Nhập sai SĐT của bệnh nhân -> Bị từ chối 400
         assert request("/api/forgot-password/request-otp", "POST", {"username": "patient", "phone": "0999999999"})[0] == 400
         # Nhập đúng SĐT của bệnh nhân DEMO-001 (0901000001) -> Nhận OTP thành công
+        # Chưa có Gmail -> không cấp mã
+        assert request("/api/forgot-password/request-otp", "POST", {"username": "patient", "phone": "0901000001"})[0] == 400
+        assert request("/api/users/patient", "PUT", {"email": "khong-hop-le"}, admin_cookie, admin_csrf)[0] == 400
+        assert request("/api/users/patient", "PUT", {"email": "benhnhan.test@gmail.com"}, admin_cookie, admin_csrf)[0] == 200
         st_otp, otp_res, _ = request("/api/forgot-password/request-otp", "POST", {"username": "patient", "phone": "0901000001"})
-        assert st_otp == 200 and "otp_code" in otp_res
-        otp_code = otp_res["otp_code"]
+        assert st_otp == 200, otp_res
+        mail_to, _, mail_body = outbox()[-1]
+        assert mail_to == "benhnhan.test@gmail.com"
+        otp_code = re.search(r"\b\d{6}\b", mail_body).group()
+        # Mã chỉ đi qua email, không bao giờ trả về trình duyệt
+        assert "otp_code" not in otp_res and otp_code not in json.dumps(otp_res)
+        # Xin mã liên tiếp bị giãn cách
+        assert request("/api/forgot-password/request-otp", "POST", {"username": "patient", "phone": "0901000001"})[0] == 429
         new_pat_pw = "NewPatient@2026!"
         st_rst, rst_res, _ = request(
             "/api/forgot-password/reset",
@@ -221,7 +243,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         assert request(
             "/api/patients",
             "POST",
-            {"id": "DEMO-017", "full_name": "Test Nurse", "birth_year": 1991, "site": "Branch", "diagnosis": "Test"},
+            {"id": "DEMO-101", "full_name": "Test Nurse", "birth_year": 1991, "site": "Branch", "diagnosis": "Test"},
             nurse_cookie,
             nurse_csrf,
         )[0] == 403
@@ -265,12 +287,49 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         )
         assert st_canc == 200 and canc_res["status"] == "cancelled"
 
-        # Bác sĩ tạo mới hồ sơ DEMO-017 (có attending_doctor)
+        # Bệnh nhân nhận email khi lịch được xác nhận / huỷ (gửi ở luồng phụ), thư không chứa lý do khám
+        for _ in range(100):
+            status_mails = [m for m in outbox() if "Lịch khám ngày" in m[1]]
+            if len(status_mails) >= 2:
+                break
+            time.sleep(0.05)
+        assert len(status_mails) == 2 and all(m[0] == "benhnhan.test@gmail.com" for m in status_mails)
+        assert not any("huyết áp" in m[2] for m in status_mails)
+
+        # Thông báo tái khám & thông báo chung: phân quyền, kiểm tra dữ liệu, nội dung thư
+        followup = {"recipient": "patient", "kind": "followup", "followup_date": BOOK_DATE, "followup_time": "09:00", "message": "Mang theo sổ khám."}
+        assert request("/api/notifications", "POST", followup, nurse_cookie, nurse_csrf)[0] == 403
+        assert request("/api/notifications", "POST", followup, pat_cookie, pat_csrf)[0] == 403
+        assert request("/api/notifications", "POST", followup, doc_cookie)[0] == 403  # thiếu CSRF
+        assert request("/api/notifications", "POST", dict(followup, followup_date="2020-01-01"), doc_cookie, doc_csrf)[0] == 400
+        assert request("/api/notifications", "POST", dict(followup, followup_date="abc"), doc_cookie, doc_csrf)[0] == 400
+        broadcast = {"recipient": "all_patients", "kind": "general", "subject": "Lịch nghỉ\r\nBcc: x@evil.test", "message": "Bệnh viện nghỉ lễ."}
+        assert request("/api/notifications", "POST", broadcast, doc_cookie, doc_csrf)[0] == 403
+        st, sent_res, _ = request("/api/notifications", "POST", followup, doc_cookie, doc_csrf)
+        assert st == 200 and sent_res["sent"] == 1, sent_res
+        assert outbox()[-1][0] == "benhnhan.test@gmail.com" and "09:00" in outbox()[-1][2] and "Mang theo sổ khám." in outbox()[-1][2]
+        st, sent_res, _ = request("/api/notifications", "POST", broadcast, admin_cookie, admin_csrf)
+        assert st == 200 and sent_res["sent"] == 1, sent_res
+        assert "\n" not in outbox()[-1][1].strip() and outbox()[-1][0] == "benhnhan.test@gmail.com"
+        st, recips, _ = request("/api/recipients", cookie=doc_cookie)
+        assert st == 200 and "benhnhan.test" not in json.dumps(recips)
+        assert request("/api/recipients", cookie=nurse_cookie)[0] == 403
+
+        # Đổi Gmail nhận OTP phải xác nhận mật khẩu hiện tại
+        takeover = {"full_name": "Nguyễn An", "birth_year": 1985, "phone": "0988777666", "email": "ke.la@gmail.com"}
+        assert request("/api/profile", "PUT", takeover, pat_cookie, pat_csrf)[0] == 403
+        assert request("/api/profile", "PUT", dict(takeover, current_password=new_pat_pw), pat_cookie, pat_csrf)[0] == 200
+
+        # Đủ 36 hồ sơ mẫu, mã không trùng
+        sample_ids = [p["id"] for p in request("/api/patients", cookie=doc_cookie)[1]]
+        assert sample_ids == [f"DEMO-{i:03d}" for i in range(1, 37)], sample_ids
+
+        # Bác sĩ tạo mới hồ sơ DEMO-101 (có attending_doctor)
         st, create_res, _ = request(
             "/api/patients",
             "POST",
             {
-                "id": "DEMO-017",
+                "id": "DEMO-101",
                 "full_name": "Lê Hoàng Nam (giả lập)",
                 "birth_year": 1991,
                 "site": "Branch",
@@ -309,12 +368,26 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         )
         assert st == 200 and "diagnosis" in upd_res["revision"]["changed_fields"]
 
-        # Đợi hết 2.1s cooldown, Bác sĩ xóa DEMO-017 -> Thành công 200 OK
+        # Đợi hết 2.1s cooldown, Bác sĩ xóa DEMO-101 -> Thành công 200 OK
         time.sleep(2.1)
-        assert request("/api/patients/DEMO-017", "DELETE", {}, doc_cookie, doc_csrf)[0] == 200
+        assert request("/api/patients/DEMO-101", "DELETE", {}, doc_cookie, doc_csrf)[0] == 200
+
+        # Mã hoá bệnh án: trong file CSDL chỉ có bản mã, API vẫn trả bản rõ cho người có quyền
+        db_file = Path(tmp) / "ehr.db"
+        with sqlite3.connect(db_file) as conn:
+            for table, column in (
+                ("medical_records", "diagnosis"), ("medical_records", "treatment_plan"), ("medical_records", "care_note"),
+                ("record_revisions", "old_values_json"), ("record_revisions", "new_values_json"), ("record_revisions", "diff_summary"),
+                ("appointments", "reason"),
+            ):
+                values = [r[0] for r in conn.execute(f"SELECT {column} FROM {table}")]
+                assert values and all(v.startswith("enc:v1:") for v in values), f"Plaintext in {table}.{column}"
+        raw_db = db_file.read_bytes()
+        for secret_text in ("Amlodipin", "Tái khám huyết áp định kỳ", "Đã điều chỉnh thuốc", "Hạ sốt, bù nước"):
+            assert secret_text.encode("utf-8") not in raw_db, f"Plaintext left in database file: {secret_text}"
+        assert "Đã điều chỉnh thuốc".encode("utf-8") in request("/api/export", cookie=doc_cookie)[1]
 
         # 8. Kiểm tra Chính sách Lưu trữ Lịch sử Chỉnh sửa 15 ngày / 2 lần gần nhất (Retention Policy)
-        db_file = Path(tmp) / "ehr.db"
         now_ts = time.time()
         with sqlite3.connect(db_file) as conn:
             conn.execute("DELETE FROM record_revisions WHERE record_id = 'DEMO-005'")
@@ -452,7 +525,26 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             assert expected_ev in events_logged, f"Missing expected SIEM audit event: {expected_ev}"
         assert not any(password in json.dumps(x) for x in lines), "Password leaked into audit.jsonl!"
 
-        print("PASS: All MediCare v2.1 requirements (Patient Phone OTP Password Reset, Nurse Read-Only Records & Schedule, Cascading Dept/Doctor Appointment Workflow, Doctor Confirm/Cancel Weekly Schedule, and Wazuh SIEM JSONL) verified successfully!")
+        # 10. Khởi động lại vẫn đọc được dữ liệu (gồm dòng bản rõ vừa chèn được mã hoá bổ sung); sai khoá thì từ chối chạy
+        process.terminate()
+        process.wait(timeout=5)
+        process = start_server()
+        doc_cookie, _, _ = login("doctor")
+        st, records, _ = request("/api/patients", cookie=doc_cookie)
+        assert st == 200 and records[0]["diagnosis"] == "Tăng huyết áp độ 2 - Đã điều chỉnh thuốc (giả lập)"
+        with sqlite3.connect(db_file) as conn:
+            assert not conn.execute("SELECT 1 FROM record_revisions WHERE diff_summary NOT LIKE 'enc:v1:%'").fetchone()
+        process.terminate()
+        process.wait(timeout=5)
+        process = None
+        key_file = data_dir / "phi.key"
+        key_file.write_text(base64.b64encode(os.urandom(32)).decode(), encoding="ascii")
+        assert subprocess.run([sys.executable, str(root / "app.py")], env=env, capture_output=True, timeout=20).returncode != 0
+        key_file.unlink()
+        assert subprocess.run([sys.executable, str(root / "app.py")], env=env, capture_output=True, timeout=20).returncode != 0
+        assert not key_file.exists(), "Server must not create a new key over existing encrypted data"
+
+        print("PASS: All MediCare requirements (RBAC, Email OTP, Notifications, PHI Encryption, Appointments, IDS/IPS, Audit/Wazuh JSONL) verified successfully!")
     finally:
         if process:
             process.terminate()

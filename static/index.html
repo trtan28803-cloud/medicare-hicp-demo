@@ -27,6 +27,7 @@
       <button id="usersNav" type="button" hidden>Quản lý tài khoản</button>
       <button id="revisionsNav" type="button" hidden>Lịch sử chỉnh sửa</button>
       <button id="auditNav" type="button" hidden>Nhật ký hệ thống</button>
+      <button id="notifyNav" type="button" hidden>Gửi thông báo</button>
     </nav>
     <div class="aside-bottom">
       <div class="aside-status"><span class="dot"></span><span>Hệ thống MediCare</span></div>
@@ -227,6 +228,14 @@
             <span class="field-label">Địa chỉ liên hệ</span>
             <input id="profAddress" maxlength="255">
           </label>
+          <label>
+            <span class="field-label">Gmail nhận mã OTP & thông báo</span>
+            <input id="profEmail" type="email" maxlength="120" placeholder="ten@gmail.com">
+          </label>
+          <label>
+            <span class="field-label">Mật khẩu hiện tại (chỉ cần khi đổi Gmail)</span>
+            <input id="profPassword" type="password" autocomplete="current-password" maxlength="256">
+          </label>
         </div>
         <div class="form-actions">
           <button class="primary" type="submit">Lưu thay đổi</button>
@@ -377,7 +386,11 @@
             </label>
             <label>
               <span class="field-label">Mật khẩu</span>
-              <input id="uPassword" type="password" required maxlength="128" placeholder="Tối thiểu 10 ký tự (Chữ hoa, thường, số, ký tự đặc biệt)">
+              <input id="uPassword" type="password" required maxlength="128" placeholder="Tối thiểu 10 ký tự (để trống nếu không đổi)">
+            </label>
+            <label>
+              <span class="field-label">Gmail (nhận OTP & thông báo)</span>
+              <input id="uEmail" type="email" maxlength="120" placeholder="Tùy chọn">
             </label>
           </div>
           <div class="form-actions">
@@ -523,6 +536,54 @@
         </div>
       </div>
     </section>
+
+    <!-- 8. PHÂN HỆ GỬI THÔNG BÁO QUA EMAIL (BÁC SĨ & ADMIN) -->
+    <section id="notifyPanel" class="panel" hidden>
+      <div class="toolbar">
+        <div>
+          <h2>Soạn thông báo gửi qua Gmail</h2>
+          <p class="muted toolbar-sub">Email không được mã hoá đầu cuối: không ghi chẩn đoán, đơn thuốc hay kết quả xét nghiệm vào nội dung.</p>
+        </div>
+      </div>
+      <form id="notifyForm">
+        <div class="form-grid-3">
+          <label>
+            <span class="field-label">Loại thông báo</span>
+            <select id="ntKind">
+              <option value="followup">Nhắc lịch tái khám</option>
+              <option value="general">Thông báo chung</option>
+            </select>
+          </label>
+          <label>
+            <span class="field-label">Người nhận</span>
+            <select id="ntRecipient" required></select>
+          </label>
+          <label>
+            <span class="field-label">Tiêu đề (tái khám có thể để trống)</span>
+            <input id="ntSubject" maxlength="150">
+          </label>
+        </div>
+        <div id="ntFollowupFields" class="form-grid-3">
+          <label>
+            <span class="field-label">Ngày tái khám</span>
+            <input id="ntDate" type="date">
+          </label>
+          <label>
+            <span class="field-label">Giờ tái khám (tùy chọn)</span>
+            <input id="ntTime" type="time">
+          </label>
+        </div>
+        <div class="form-row-single">
+          <label>
+            <span class="field-label">Nội dung</span>
+            <textarea id="ntMessage" rows="5" maxlength="2000"></textarea>
+          </label>
+        </div>
+        <div class="form-actions">
+          <button id="ntSendBtn" class="primary" type="submit">Gửi thông báo</button>
+        </div>
+      </form>
+    </section>
   </main>
 
   <!-- HỘP THOẠI QUÊN MẬT KHẨU DÀNH CHO BỆNH NHÂN (XÁC THỰC SĐT + OTP) -->
@@ -530,11 +591,11 @@
     <div class="dialog-head">
       <div>
         <span class="eyebrow">KHÔI PHỤC TÀI KHOẢN BỆNH NHÂN</span>
-        <h2>Đặt lại mật khẩu qua Số điện thoại</h2>
+        <h2>Đặt lại mật khẩu bằng mã OTP qua Gmail</h2>
       </div>
       <button id="closeForgotDialog" aria-label="Đóng" type="button">×</button>
     </div>
-    <p class="muted">Nhập tên đăng nhập và số điện thoại đã đăng ký trong hồ sơ bệnh án để nhận mã xác thực OTP.</p>
+    <p class="muted">Nhập tên đăng nhập và số điện thoại đã đăng ký. Mã xác thực OTP sẽ được gửi tới Gmail của tài khoản.</p>
     <div id="forgotNotice" class="forgot-notice" hidden></div>
     <form id="forgotRequestForm">
       <div class="form-row">

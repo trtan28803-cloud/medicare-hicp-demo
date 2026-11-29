@@ -493,6 +493,10 @@ p {
   margin-top: 14px;
 }
 
+#ntFollowupFields {
+  margin-top: 14px;
+}
+
 .form-actions {
   margin-top: 16px;
   display: flex;

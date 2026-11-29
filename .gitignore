@@ -5,4 +5,7 @@ data/
 *.db
 audit.jsonl
 .env
+*.env
+*.key
+outbox/
 learning-path/

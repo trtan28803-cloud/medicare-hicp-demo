@@ -54,11 +54,11 @@ function cell(row, text, className = '') {
 
 const ALL_PANELS = [
   'loginPanel', 'workspace', 'schedulePanel', 'profilePanel',
-  'appointmentsPanel', 'usersPanel', 'revisionsPanel', 'auditPanel'
+  'appointmentsPanel', 'usersPanel', 'revisionsPanel', 'auditPanel', 'notifyPanel'
 ];
 const ALL_NAVS = [
   'patientsNav', 'scheduleNav', 'profileNav', 'appointmentsNav',
-  'usersNav', 'revisionsNav', 'auditNav'
+  'usersNav', 'revisionsNav', 'auditNav', 'notifyNav'
 ];
 
 // 0. ĐIỀU KHIỂN ẨN / HIỆN SIDEBAR (TIẾT KIỆM KHÔNG GIAN & LƯU TRẠNG THÁI)
@@ -116,7 +116,8 @@ function tab(panelId) {
     appointmentsPanel: 'appointmentsNav',
     usersPanel: 'usersNav',
     revisionsPanel: 'revisionsNav',
-    auditPanel: 'auditNav'
+    auditPanel: 'auditNav',
+    notifyPanel: 'notifyNav'
   };
   ALL_NAVS.forEach(id => { if ($(id)) $(id).classList.toggle('active', navMap[panelId] === id); });
   const titleMap = {
@@ -126,7 +127,8 @@ function tab(panelId) {
     appointmentsPanel: 'Đặt lịch khám bệnh',
     usersPanel: 'Quản lý tài khoản',
     revisionsPanel: 'Lịch sử chỉnh sửa hồ sơ',
-    auditPanel: 'Nhật ký hệ thống'
+    auditPanel: 'Nhật ký hệ thống',
+    notifyPanel: 'Gửi thông báo cho bệnh nhân'
   };
   if ($('pageTitle')) $('pageTitle').textContent = titleMap[panelId] || 'Hệ thống MediCare';
   if (window.innerWidth <= 960) {
@@ -171,11 +173,7 @@ $('forgotRequestForm').onsubmit = async e => {
       username: $('fpUsername').value.trim(),
       phone: $('fpPhone').value.trim()
     });
-    const otpHint = (res.otp_code || res.otp_demo_code) ? ` (Mã OTP xác thực: ${(res.otp_code || res.otp_demo_code)})` : '';
-    showForgotNotice((res.message || 'Đã gửi mã OTP.') + otpHint, false);
-    if ((res.otp_code || res.otp_demo_code)) {
-      $('fpOtp').value = (res.otp_code || res.otp_demo_code);
-    }
+    showForgotNotice(res.message || 'Đã gửi mã OTP tới email.', false);
     $('forgotResetForm').hidden = false;
   } catch (err) {
     showForgotNotice(err.message, true);
@@ -653,6 +651,7 @@ async function signedIn() {
     $('revisionsNav').hidden = false;
     $('auditNav').hidden = false;
   }
+  if (me.role === 'doctor' || me.role === 'admin') $('notifyNav').hidden = false;
 
   $('identity').replaceChildren();
   const label = document.createElement('span');
@@ -802,6 +801,8 @@ async function loadProfile() {
     $('profBirthYear').value = p.birth_year || 1990;
     $('profPhone').value = p.phone || '';
     $('profAddress').value = p.address || '';
+    $('profEmail').value = p.email || '';
+    $('profPassword').value = '';
     tab('profilePanel');
   } catch (e) {
     notify(e.message, true);
@@ -815,8 +816,11 @@ $('profileForm').onsubmit = async e => {
       full_name: $('profFullName').value.trim(),
       birth_year: Number($('profBirthYear').value),
       phone: $('profPhone').value.trim(),
-      address: $('profAddress').value.trim()
+      address: $('profAddress').value.trim(),
+      email: $('profEmail').value.trim(),
+      current_password: $('profPassword').value
     });
+    $('profPassword').value = '';
     notify('Đã lưu thông tin cá nhân.');
   } catch (err) {
     notify(err.message, true);
@@ -932,6 +936,18 @@ async function loadUsers() {
   }
 }
 
+// Nhập tên tài khoản đã có: nạp sẵn thông tin để cập nhật, mật khẩu để trống nghĩa là giữ nguyên
+$('uUsername').onchange = () => {
+  const u = usersList.find(x => x.username === $('uUsername').value.trim());
+  $('uPassword').required = !u;
+  if (!u) return;
+  $('uRole').value = u.role;
+  $('uFullName').value = u.full_name || '';
+  $('uDepartment').value = u.department || '';
+  $('uLinkedId').value = u.linked_patient_id || '';
+  $('uEmail').value = u.email || '';
+};
+
 $('userForm').onsubmit = async e => {
   e.preventDefault();
   const uname = $('uUsername').value.trim();
@@ -940,10 +956,12 @@ $('userForm').onsubmit = async e => {
     username: uname,
     role: roleVal,
     full_name: $('uFullName').value.trim(),
-    department: (roleVal === 'doctor' || roleVal === 'nurse') ? ($('uDepartment').value || null) : null,
-    linked_patient_id: $('uLinkedId').value.trim() || null,
+    department: (roleVal === 'doctor' || roleVal === 'nurse') ? $('uDepartment').value : '',
+    linked_patient_id: $('uLinkedId').value.trim(),
     password: $('uPassword').value
   };
+  // Để trống thì giữ nguyên email đang có của tài khoản
+  if ($('uEmail').value.trim()) payload.email = $('uEmail').value.trim();
   try {
     await api('/api/users', 'POST', payload);
     $('uPassword').value = '';
@@ -1018,6 +1036,57 @@ $('exportBtn').onclick = async () => {
     notify(e.message, true);
   }
 };
+
+// 8. GỬI THÔNG BÁO QUA EMAIL (BÁC SĨ & ADMIN)
+function updateNotifyFields() {
+  const followup = $('ntKind').value === 'followup';
+  $('ntFollowupFields').hidden = !followup;
+  $('ntDate').required = followup;
+  $('ntSubject').required = !followup;
+  $('ntMessage').required = !followup;
+}
+
+async function loadNotify() {
+  try {
+    const res = await api('/api/recipients');
+    $('ntRecipient').replaceChildren();
+    if (me.role === 'admin') $('ntRecipient').append(new Option('Tất cả bệnh nhân', 'all_patients'));
+    for (const p of res.patients) {
+      $('ntRecipient').append(new Option(`${p.full_name} (${p.username})${p.has_email ? '' : ' — chưa có Gmail'}`, p.username));
+    }
+    $('ntDate').min = formatIsoDate(new Date());
+    updateNotifyFields();
+    tab('notifyPanel');
+    if (!res.mail_enabled) notify('Máy chủ chưa cấu hình gửi email, thông báo sẽ không gửi được.', true);
+  } catch (e) {
+    notify(e.message, true);
+  }
+}
+
+$('ntKind').onchange = updateNotifyFields;
+$('notifyForm').onsubmit = async e => {
+  e.preventDefault();
+  const followup = $('ntKind').value === 'followup';
+  $('ntSendBtn').disabled = true;
+  try {
+    const res = await api('/api/notifications', 'POST', {
+      recipient: $('ntRecipient').value,
+      kind: $('ntKind').value,
+      subject: $('ntSubject').value.trim(),
+      message: $('ntMessage').value.trim(),
+      followup_date: followup ? $('ntDate').value : '',
+      followup_time: followup ? $('ntTime').value : ''
+    });
+    $('ntSubject').value = '';
+    $('ntMessage').value = '';
+    notify(res.message);
+  } catch (err) {
+    notify(err.message, true);
+  } finally {
+    $('ntSendBtn').disabled = false;
+  }
+};
+$('notifyNav').onclick = () => { hideNotice(); loadNotify(); };
 
 if ($('userSearchInput')) {
   $('userSearchInput').oninput = renderUsersTable;

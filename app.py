@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import smtplib
 import sqlite3
 import ssl
 import struct
@@ -18,11 +19,17 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+except ImportError:
+    sys.exit("Thiếu thư viện mã hoá. Cài đặt: sudo apt install python3-cryptography (hoặc: pip install cryptography)")
 
 # Windows console mặc định cp1252 -> in tiếng Việt gây UnicodeEncodeError. Ép UTF-8.
 for _stream in (sys.stdout, sys.stderr):
@@ -61,6 +68,27 @@ IPS_RECIDIVISM_WINDOW_SECONDS = int(os.environ.get("HICP_IPS_RECIDIVISM_WINDOW",
 EXPORT_WINDOW_SECONDS = 300
 EXPORT_MAX_COUNT = 2
 OTP_EXPIRY_SECONDS = 180
+OTP_RESEND_SECONDS = int(os.environ.get("HICP_OTP_RESEND_SECONDS", "60"))
+
+# Khoá mã hoá bệnh án (32 byte, base64). Triển khai thật nên đặt ngoài DATA_DIR để bản sao lưu CSDL không kèm khoá
+PHI_KEY_FILE_ENV = os.environ.get("HICP_PHI_KEY_FILE", "").strip()
+PHI_KEY_PATH = Path(PHI_KEY_FILE_ENV) if PHI_KEY_FILE_ENV else DATA_DIR / "phi.key"
+PHI_PREFIX = "enc:v1:"
+PHI_CIPHER = None  # khởi tạo trong init_storage()
+# Bảng -> (các cột được mã hoá, các cột định danh gắn vào AAD để bản mã không thể bị tráo sang hồ sơ khác)
+PHI_COLUMNS = {
+    "medical_records": (("diagnosis", "treatment_plan", "care_note"), ("id",)),
+    "record_revisions": (("old_values_json", "new_values_json", "diff_summary"), ("record_id",)),
+    "appointments": (("reason",), ("user_id", "appointment_date")),
+}
+
+# Gửi email (Gmail: dùng "Mật khẩu ứng dụng", không dùng mật khẩu đăng nhập)
+SMTP_HOST = os.environ.get("HICP_SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.environ.get("HICP_SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("HICP_SMTP_USER", "").strip()
+SMTP_PASSWORD = os.environ.get("HICP_SMTP_PASSWORD", "").replace(" ", "")
+MAIL_OUTBOX = os.environ.get("HICP_MAIL_OUTBOX", "").strip()  # chỉ để kiểm thử: ghi thư ra file thay vì gửi
+EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 
 # Chính sách lưu trữ & cân bằng tải Hồ sơ bệnh án
 SAVE_COOLDOWN_SECONDS = float(os.environ.get("HICP_SAVE_COOLDOWN_SECONDS", "60"))
@@ -93,7 +121,7 @@ USER_SAVE_TRACKER: dict[str, float] = {}
 RESET_OTPS: dict[str, dict] = {}
 LAST_MEM_PRUNE_EPOCH: float = 0.0
 
-# 16 Hồ sơ bệnh án chuẩn (Giữ nguyên mã DEMO-001..016 và bổ sung Bác sĩ điều trị)
+# Hồ sơ bệnh án mẫu DEMO-001..036 (kèm Bác sĩ điều trị)
 SYNTHETIC_PATIENTS = [
     ("DEMO-001", "Nguyễn An (giả lập)", 1985, "0901000001", "Quận 1, TP.HCM (giả lập)", "HQ", "Tăng huyết áp độ 1 (giả lập)", "Kiểm soát huyết áp bằng Amlodipin 5mg", "Theo dõi huyết áp định kỳ tại HQ.", "BS.CKI Trần Minh Quân"),
     ("DEMO-002", "Trần Bình (giả lập)", 1992, "0901000002", "Quận 3, TP.HCM (giả lập)", "Branch", "Viêm mũi dị ứng (giả lập)", "Xịt mũi corticosteroid tại chỗ", "Khám ban đầu tại chi nhánh Branch.", "BS.CKI Vũ Đức Anh"),
@@ -111,6 +139,26 @@ SYNTHETIC_PATIENTS = [
     ("DEMO-014", "Phan Quỳnh Nga (giả lập)", 2000, "0901000014", "Quận 12, TP.HCM (giả lập)", "Branch", "Dị ứng thức ăn nhẹ (giả lập)", "Loratadin 10mg khi có triệu chứng", "Dừng thực phẩm gây dị ứng, theo dõi tại nhà.", "BS.CKII Phạm Thu Hà"),
     ("DEMO-015", "Lương Tấn Phát (giả lập)", 1975, "0901000015", "Gò Vấp, TP.HCM (giả lập)", "HQ", "Tăng acid uric máu / Gout (giả lập)", "Allopurinol 300mg sau ăn", "Hạn chế đạm động vật và bia rượu.", "BS.CKII Phạm Thu Hà"),
     ("DEMO-016", "Dương Uyên Thư (giả lập)", 1993, "0901000016", "Tân Phú, TP.HCM (giả lập)", "Branch", "Viêm kết mạc dị ứng (giả lập)", "Olopatadin 0.1% nhỏ mắt", "Nhỏ mắt kháng histamine theo đơn.", "BS.CKI Vũ Đức Anh"),
+    ("DEMO-017", "Hà Văn Khoa (giả lập)", 1987, "0901000017", "Quận 1, TP.HCM (giả lập)", "HQ", "Viêm phế quản cấp (giả lập)", "Long đờm, uống nhiều nước ấm", "Tái khám nếu sốt kéo dài quá 3 ngày.", "BS.CKI Trần Minh Quân"),
+    ("DEMO-018", "Lý Thị Hồng (giả lập)", 1971, "0901000018", "Quận 3, TP.HCM (giả lập)", "Branch", "Suy giáp (giả lập)", "Levothyroxin 50mcg buổi sáng khi đói", "Kiểm tra TSH sau 6 tuần.", "BS.CKII Phạm Thu Hà"),
+    ("DEMO-019", "Tạ Quốc Bình (giả lập)", 1958, "0901000019", "Quận 5, TP.HCM (giả lập)", "HQ", "Rung nhĩ không do bệnh van tim (giả lập)", "Thuốc chống đông đường uống, kiểm soát tần số tim", "Theo dõi dấu hiệu chảy máu.", "ThS.BS Lê Hoàng Nam"),
+    ("DEMO-020", "Châu Mỹ Linh (giả lập)", 1999, "0901000020", "Quận 7, TP.HCM (giả lập)", "Branch", "Viêm xoang cấp (giả lập)", "Rửa mũi nước muối, xịt corticosteroid", "Tái khám sau 10 ngày.", "BS.CKI Vũ Đức Anh"),
+    ("DEMO-021", "Đinh Công Thành (giả lập)", 1983, "0901000021", "Tân Bình, TP.HCM (giả lập)", "HQ", "Hội chứng ruột kích thích (giả lập)", "Điều chỉnh chế độ ăn, thuốc giảm co thắt", "Ghi nhật ký thực phẩm gây khó chịu.", "BS.CKI Trần Minh Quân"),
+    ("DEMO-022", "Võ Thị Thanh Trúc (giả lập)", 1996, "0901000022", "Bình Thạnh, TP.HCM (giả lập)", "Branch", "Đái tháo đường thai kỳ (theo dõi sau sinh) (giả lập)", "Chế độ ăn kiểm soát đường huyết", "Làm nghiệm pháp dung nạp glucose sau sinh 6-12 tuần.", "BS.CKII Phạm Thu Hà"),
+    ("DEMO-023", "Phùng Gia Hưng (giả lập)", 1962, "0901000023", "Phú Nhuận, TP.HCM (giả lập)", "HQ", "Suy tim phân suất tống máu giảm (giả lập)", "Thuốc ức chế men chuyển, chẹn beta, lợi tiểu", "Cân hằng ngày, hạn chế muối.", "ThS.BS Lê Hoàng Nam"),
+    ("DEMO-024", "Lâm Ngọc Diệp (giả lập)", 2005, "0901000024", "Thủ Đức, TP.HCM (giả lập)", "Branch", "Viêm amidan cấp (giả lập)", "Kháng sinh theo đơn, giảm đau hạ sốt", "Uống đủ liệu trình kháng sinh.", "BS.CKI Vũ Đức Anh"),
+    ("DEMO-025", "Trương Minh Đức (giả lập)", 1979, "0901000025", "Quận 10, TP.HCM (giả lập)", "HQ", "Trào ngược dạ dày thực quản (giả lập)", "Thuốc ức chế bơm proton trước ăn sáng", "Không nằm ngay sau ăn.", "BS.CKI Trần Minh Quân"),
+    ("DEMO-026", "Nguyễn Thị Kim Ngân (giả lập)", 1967, "0901000026", "Quận 4, TP.HCM (giả lập)", "Branch", "Loãng xương sau mãn kinh (giả lập)", "Bổ sung calci, vitamin D, thuốc chống huỷ xương", "Đo mật độ xương lại sau 1 năm.", "BS.CKII Phạm Thu Hà"),
+    ("DEMO-027", "Huỳnh Tấn Lộc (giả lập)", 1974, "0901000027", "Quận 6, TP.HCM (giả lập)", "HQ", "Tăng huyết áp độ 2 (giả lập)", "Phối hợp 2 thuốc hạ áp", "Đo huyết áp tại nhà sáng và tối.", "ThS.BS Lê Hoàng Nam"),
+    ("DEMO-028", "Mạc Thảo Vy (giả lập)", 2010, "0901000028", "Quận 8, TP.HCM (giả lập)", "Branch", "Viêm tai giữa cấp (giả lập)", "Giảm đau, kháng sinh khi có chỉ định", "Giữ tai khô, tái khám sau 1 tuần.", "BS.CKI Vũ Đức Anh"),
+    ("DEMO-029", "Đoàn Hữu Phước (giả lập)", 1990, "0901000029", "Quận 11, TP.HCM (giả lập)", "HQ", "Đau đầu căng cơ (giả lập)", "Paracetamol khi đau, tập giãn cơ cổ vai", "Ngủ đủ giấc, giảm thời gian nhìn màn hình.", "BS.CKI Trần Minh Quân"),
+    ("DEMO-030", "Kiều Bích Hạnh (giả lập)", 1986, "0901000030", "Quận 12, TP.HCM (giả lập)", "Branch", "Cường giáp (Basedow) (giả lập)", "Thuốc kháng giáp tổng hợp", "Kiểm tra công thức máu và chức năng giáp định kỳ.", "BS.CKII Phạm Thu Hà"),
+    ("DEMO-031", "Tôn Thất Vĩnh (giả lập)", 1955, "0901000031", "Gò Vấp, TP.HCM (giả lập)", "HQ", "Sau đặt stent mạch vành (giả lập)", "Kháng kết tập tiểu cầu kép, statin", "Không tự ý ngưng thuốc.", "ThS.BS Lê Hoàng Nam"),
+    ("DEMO-032", "Dương Khánh Chi (giả lập)", 2002, "0901000032", "Tân Phú, TP.HCM (giả lập)", "Branch", "Viêm thanh quản cấp (giả lập)", "Hạn chế nói, khí dung theo chỉ định", "Khám lại nếu khàn tiếng quá 3 tuần.", "BS.CKI Vũ Đức Anh"),
+    ("DEMO-033", "Lưu Đức Trí (giả lập)", 1969, "0901000033", "Bình Tân, TP.HCM (giả lập)", "HQ", "Bệnh phổi tắc nghẽn mạn tính (giả lập)", "Thuốc giãn phế quản dạng hít", "Cai thuốc lá, tiêm phòng cúm.", "BS.CKI Trần Minh Quân"),
+    ("DEMO-034", "Ông Thị Mỹ Duyên (giả lập)", 1994, "0901000034", "Nhà Bè, TP.HCM (giả lập)", "Branch", "Hội chứng buồng trứng đa nang (giả lập)", "Thay đổi lối sống, điều hoà kinh nguyệt", "Theo dõi cân nặng và đường huyết.", "BS.CKII Phạm Thu Hà"),
+    ("DEMO-035", "Hồ Anh Tuấn (giả lập)", 1981, "0901000035", "Hóc Môn, TP.HCM (giả lập)", "HQ", "Ngoại tâm thu thất lành tính (giả lập)", "Hạn chế cà phê, chất kích thích", "Đo Holter điện tim sau 3 tháng.", "ThS.BS Lê Hoàng Nam"),
+    ("DEMO-036", "Quách Phương Nam (giả lập)", 1976, "0901000036", "Củ Chi, TP.HCM (giả lập)", "Branch", "Giảm thính lực dẫn truyền (giả lập)", "Lấy nút ráy tai, đo thính lực", "Đo lại thính lực sau 1 tháng.", "BS.CKI Vũ Đức Anh"),
 ]
 
 
@@ -171,6 +219,115 @@ def ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: st
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
 
+def phi_aad(table: str, column: str, row) -> bytes:
+    keys = PHI_COLUMNS[table][1]
+    return ":".join([table, column] + [str(row[k]) for k in keys]).encode("utf-8")
+
+
+def encrypt_phi(table: str, column: str, row, value: str) -> str:
+    nonce = secrets.token_bytes(12)
+    sealed = PHI_CIPHER.encrypt(nonce, (value or "").encode("utf-8"), phi_aad(table, column, row))
+    return PHI_PREFIX + base64.b64encode(nonce + sealed).decode("ascii")
+
+
+def decrypt_row(table: str, row) -> dict:
+    """Trả về bản sao của dòng CSDL với các cột PHI đã giải mã. Sai khoá hoặc bản mã bị sửa sẽ ném InvalidTag."""
+    item = dict(row)
+    for column in PHI_COLUMNS[table][0]:
+        value = item.get(column)
+        if isinstance(value, str) and value.startswith(PHI_PREFIX):
+            blob = base64.b64decode(value[len(PHI_PREFIX):])
+            item[column] = PHI_CIPHER.decrypt(blob[:12], blob[12:], phi_aad(table, column, item)).decode("utf-8")
+    return item
+
+
+def init_phi_encryption(conn: sqlite3.Connection) -> None:
+    """Nạp khoá và mã hoá mọi giá trị PHI còn ở dạng rõ (dữ liệu cũ hoặc dữ liệu mẫu)."""
+    global PHI_CIPHER
+    has_ciphertext = any(
+        conn.execute(f"SELECT 1 FROM {table} WHERE {column} LIKE ? LIMIT 1", (PHI_PREFIX + "%",)).fetchone()
+        for table, (columns, _) in PHI_COLUMNS.items()
+        for column in columns
+    )
+    if not PHI_KEY_PATH.is_file():
+        # Tạo khoá mới khi đã có bản mã sẽ làm mất dữ liệu vĩnh viễn, nên dừng lại
+        if has_ciphertext or PHI_KEY_FILE_ENV:
+            sys.exit(f"Không tìm thấy khoá mã hoá {PHI_KEY_PATH}. Khôi phục đúng file khoá rồi khởi động lại.")
+        fd = os.open(str(PHI_KEY_PATH), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(base64.b64encode(secrets.token_bytes(32)).decode("ascii") + "\n")
+    key = base64.b64decode(PHI_KEY_PATH.read_text(encoding="ascii").strip())
+    if len(key) != 32:
+        sys.exit(f"Khoá mã hoá {PHI_KEY_PATH} không hợp lệ (cần 32 byte dạng base64).")
+    PHI_CIPHER = AESGCM(key)
+
+    conn.row_factory = sqlite3.Row
+    migrated = 0
+    for table, (columns, _) in PHI_COLUMNS.items():
+        for row in conn.execute(f"SELECT * FROM {table}").fetchall():
+            try:
+                decrypt_row(table, row)
+            except Exception:
+                sys.exit(f"Không giải mã được dữ liệu bảng {table}: sai khoá hoặc dữ liệu đã bị thay đổi.")
+            todo = [c for c in columns if not str(row[c]).startswith(PHI_PREFIX)]
+            if todo:
+                conn.execute(
+                    f"UPDATE {table} SET {', '.join(c + ' = ?' for c in todo)} WHERE id = ?",
+                    [encrypt_phi(table, c, row, row[c]) for c in todo] + [row["id"]],
+                )
+                migrated += 1
+    conn.commit()
+    if migrated:
+        conn.execute("VACUUM")  # xoá bản rõ còn sót trong các trang trống của file SQLite
+
+
+def mail_enabled() -> bool:
+    return bool(MAIL_OUTBOX or (SMTP_USER and SMTP_PASSWORD))
+
+
+def send_email(to_addr: str, subject: str, body: str) -> bool:
+    msg = EmailMessage()
+    msg["From"] = SMTP_USER or "no-reply@medicare.local"
+    msg["To"] = to_addr
+    msg["Subject"] = " ".join(subject.split())
+    msg.set_content(body + "\n\n— Hệ thống MediCare (thư tự động, vui lòng không trả lời)")
+    try:
+        if MAIL_OUTBOX:
+            Path(MAIL_OUTBOX).mkdir(parents=True, exist_ok=True)
+            (Path(MAIL_OUTBOX) / f"{time.time_ns()}-{secrets.token_hex(4)}.eml").write_bytes(bytes(msg))
+        else:
+            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
+                smtp.starttls(context=ssl.create_default_context())
+                smtp.login(SMTP_USER, SMTP_PASSWORD)
+                smtp.send_message(msg)
+        return True
+    except (OSError, smtplib.SMTPException) as exc:
+        print(f"Gửi email thất bại: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return False
+
+
+def mask_email(addr: str) -> str:
+    name, _, domain = addr.partition("@")
+    return f"{name[:2]}***@{domain}"
+
+
+def email_appointment_status(appt: dict, status: str, doctor_name: str) -> None:
+    """Báo cho bệnh nhân khi lịch được xác nhận hoặc huỷ. Không đưa lý do khám vào thư."""
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        row = conn.execute("SELECT email FROM users WHERE id = ? AND role = 'patient' AND is_active = 1", (appt["user_id"],)).fetchone()
+    if not row or not row[0] or not mail_enabled():
+        return
+    label = "ĐÃ ĐƯỢC XÁC NHẬN" if status == "confirmed" else "ĐÃ BỊ HUỶ"
+    sent = send_email(
+        row[0],
+        f"MediCare: Lịch khám ngày {appt['appointment_date']} {label.lower()}",
+        f"Xin chào {appt['patient_name']},\n\nLịch khám của bạn {label}.\n"
+        f"Thời gian: {appt['appointment_time']} ngày {appt['appointment_date']}\n"
+        f"Khoa: {appt['department']} ({appt['branch']})\nBác sĩ: {doctor_name}",
+    )
+    write_audit("system", "system", "127.0.0.1", "notification_sent" if sent else "notification_failed", f"APPT-{appt['id']}", 200 if sent else 502)
+
+
 def init_storage() -> None:
     """Khởi tạo CSDL SQLite với đầy đủ các bảng Users (kèm Khoa), Medical_Records (kèm Bác sĩ điều trị), Record_Revisions, Audit_Logs, Appointments (kèm Bác sĩ & Trạng thái xác nhận)."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -202,6 +359,7 @@ def init_storage() -> None:
             """
         )
         ensure_column(conn, "users", "department", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(conn, "users", "email", "TEXT NOT NULL DEFAULT ''")
 
         # 2. Bảng medical_records (có cột attending_doctor lưu tên Bác sĩ điều trị)
         conn.execute(
@@ -398,7 +556,7 @@ def init_storage() -> None:
         pat_row = conn.execute("SELECT id FROM users WHERE username = 'patient'").fetchone()
         patient_uid = pat_row[0] if pat_row else None
 
-        # Khởi tạo 16 hồ sơ bệnh án
+        # Khởi tạo hồ sơ bệnh án mẫu
         for p in SYNTHETIC_PATIENTS:
             pid, fname, byear, phone, addr, site, diag, treat, cnote, att_doc = p
             linked_uid = patient_uid if pid == "DEMO-001" else None
@@ -441,6 +599,7 @@ def init_storage() -> None:
                     )
 
         conn.commit()
+        init_phi_encryption(conn)
         conn.row_factory = sqlite3.Row
         for mb in conn.execute("SELECT * FROM mac_blacklist").fetchall():
             MAC_BLACKLIST[mb["mac_address"]] = dict(mb)
@@ -698,7 +857,7 @@ def prune_record_revisions(conn: sqlite3.Connection, record_id: str, now_epoch: 
 
 
 def record_to_dict(row: sqlite3.Row) -> dict:
-    d = dict(row)
+    d = decrypt_row("medical_records", row)
     d["name"] = d["full_name"]
     d["birth"] = d["birth_year"]
     d["branch"] = d["site"]
@@ -755,9 +914,9 @@ def compute_diff_and_log_revision(
             source_ip,
             action,
             json.dumps(changed_fields, ensure_ascii=False),
-            json.dumps(old_filtered, ensure_ascii=False),
-            json.dumps(new_filtered, ensure_ascii=False),
-            diff_summary,
+            encrypt_phi("record_revisions", "old_values_json", {"record_id": record_id}, json.dumps(old_filtered, ensure_ascii=False)),
+            encrypt_phi("record_revisions", "new_values_json", {"record_id": record_id}, json.dumps(new_filtered, ensure_ascii=False)),
+            encrypt_phi("record_revisions", "diff_summary", {"record_id": record_id}, diff_summary),
             now_iso,
             now_epoch,
         ),
@@ -773,7 +932,7 @@ def compute_diff_and_log_revision(
 
 
 def mask_revision_for_role(rev_row: sqlite3.Row, viewer_role: str) -> dict:
-    item = dict(rev_row)
+    item = decrypt_row("record_revisions", rev_row)
     changed_fields = json.loads(item.pop("changed_fields", "[]"))
     old_vals = json.loads(item.pop("old_values_json", "{}"))
     new_vals = json.loads(item.pop("new_values_json", "{}"))
@@ -1136,7 +1295,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             with sqlite3.connect(DB_PATH, timeout=10) as conn:
                 conn.row_factory = sqlite3.Row
                 u = conn.execute(
-                    "SELECT id, username, role, full_name, department, birth_year, phone, address, linked_patient_id, created_at, updated_at FROM users WHERE id = ?",
+                    "SELECT id, username, role, full_name, department, birth_year, phone, address, email, linked_patient_id, created_at, updated_at FROM users WHERE id = ?",
                     (sess["user_id"],),
                 ).fetchone()
             if not u:
@@ -1164,7 +1323,24 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     rows = conn.execute(
                         "SELECT * FROM appointments ORDER BY appointment_date ASC, appointment_time ASC LIMIT 300"
                     ).fetchall()
-            self.send_json(HTTPStatus.OK, [dict(r) for r in rows])
+            self.send_json(HTTPStatus.OK, [decrypt_row("appointments", r) for r in rows])
+            return
+
+        # Danh sách bệnh nhân có thể nhận thông báo (không trả địa chỉ email)
+        if path == "/api/recipients":
+            sess = self.current_session()
+            if not sess:
+                self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Chưa đăng nhập."})
+                return
+            if sess["role"] not in ("doctor", "admin"):
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Chỉ Bác sĩ hoặc Admin được gửi thông báo."})
+                return
+            with sqlite3.connect(DB_PATH, timeout=10) as conn:
+                rows = conn.execute("SELECT username, full_name, email != '' FROM users WHERE role = 'patient' AND is_active = 1 ORDER BY full_name").fetchall()
+            self.send_json(
+                HTTPStatus.OK,
+                {"mail_enabled": mail_enabled(), "patients": [{"username": u, "full_name": n, "has_email": bool(e)} for u, n, e in rows]},
+            )
             return
 
         # 5. API QUẢN LÝ TÀI KHOẢN & PHÂN QUYỀN (/api/users) - Chỉ Admin
@@ -1180,7 +1356,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             with sqlite3.connect(DB_PATH, timeout=10) as conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
-                    "SELECT id, username, role, full_name, department, birth_year, phone, address, linked_patient_id, is_active, created_at, updated_at FROM users ORDER BY id ASC"
+                    "SELECT id, username, role, full_name, department, birth_year, phone, address, email, linked_patient_id, is_active, created_at, updated_at FROM users ORDER BY id ASC"
                 ).fetchall()
             self.send_json(HTTPStatus.OK, [dict(r) for r in rows])
             return
@@ -1297,14 +1473,16 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 EXPORT_TRACKER[ip] = history
 
             with sqlite3.connect(DB_PATH, timeout=10) as conn:
-                rows = conn.execute(
-                    "SELECT id, full_name, birth_year, site, diagnosis, treatment_plan, care_note, attending_doctor, updated_at, updated_by FROM medical_records ORDER BY id ASC"
-                ).fetchall()
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute("SELECT * FROM medical_records ORDER BY id ASC").fetchall()
 
             buf = io.StringIO()
             writer = csv.writer(buf)
-            writer.writerow(["id", "full_name", "birth_year", "site", "diagnosis", "treatment_plan", "care_note", "attending_doctor", "updated_at", "updated_by"])
-            writer.writerows(rows)
+            columns = ["id", "full_name", "birth_year", "site", "diagnosis", "treatment_plan", "care_note", "attending_doctor", "updated_at", "updated_by"]
+            writer.writerow(columns)
+            for r in rows:
+                plain = decrypt_row("medical_records", r)
+                writer.writerow([plain[c] for c in columns])
             csv_bytes = buf.getvalue().encode("utf-8")
 
             write_audit(sess["username"], sess["role"], ip, "export_records", "all_synthetic_patients", HTTPStatus.OK, user_id=sess["user_id"])
@@ -1561,32 +1739,56 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if not mail_enabled():
+                self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Hệ thống chưa cấu hình gửi email. Vui lòng liên hệ quản trị viên."})
+                return
+            if not uinfo["email"]:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Tài khoản chưa đăng ký Gmail. Vui lòng liên hệ quản trị viên."})
+                return
+
             otp_code = f"{secrets.randbelow(900000) + 100000:06d}"
             with LOCK:
+                previous = RESET_OTPS.get(username)
+                # Giãn cách giữa 2 lần gửi: chống dội thư và chống xin mã mới liên tục để xoá bộ đếm nhập sai
+                if previous and now - previous["sent_at"] < OTP_RESEND_SECONDS:
+                    wait = int(OTP_RESEND_SECONDS - (now - previous["sent_at"])) + 1
+                    self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": f"Vui lòng đợi {wait} giây trước khi yêu cầu mã mới."})
+                    return
                 RESET_OTPS[username] = {
                     "otp": otp_code,
                     "phone": phone,
+                    "sent_at": now,
                     "expires_at": now + OTP_EXPIRY_SECONDS,
                     "attempts": 0,
                 }
 
+            sent = send_email(
+                uinfo["email"],
+                "MediCare: Mã xác thực đặt lại mật khẩu",
+                f"Mã OTP của bạn: {otp_code}\nMã có hiệu lực {OTP_EXPIRY_SECONDS // 60} phút.\n\n"
+                "Nếu bạn không yêu cầu đặt lại mật khẩu, hãy bỏ qua thư này. Không chia sẻ mã cho bất kỳ ai.",
+            )
+            if not sent:
+                with LOCK:
+                    RESET_OTPS.pop(username, None)
             write_audit(
                 username,
                 "patient",
                 ip,
-                "password_reset_otp_sent",
-                f"phone:{phone[-4:]}",
-                HTTPStatus.OK,
+                "password_reset_otp_sent" if sent else "password_reset_otp_send_error",
+                f"email:{mask_email(uinfo['email'])}",
+                HTTPStatus.OK if sent else HTTPStatus.BAD_GATEWAY,
                 user_id=uinfo["id"],
-                detail="Generated 6-digit SMS OTP for patient password reset",
             )
+            if not sent:
+                self.send_json(HTTPStatus.BAD_GATEWAY, {"error": "Không gửi được email lúc này. Vui lòng thử lại sau."})
+                return
             self.send_json(
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "otp_code": otp_code,
                     "expires_in": OTP_EXPIRY_SECONDS,
-                    "message": f"Mã xác nhận OTP đã được gửi tới số điện thoại {phone}.",
+                    "message": f"Mã xác nhận OTP đã được gửi tới email {mask_email(uinfo['email'])}.",
                 },
             )
             return
@@ -1621,7 +1823,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     return
                 otp_entry["attempts"] += 1
                 if otp_entry["attempts"] > 5:
-                    RESET_OTPS.pop(username, None)
+                    # Giữ lại bản ghi để thời gian giãn cách gửi mã vẫn có hiệu lực
                     self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Nhập sai OTP quá 5 lần. Vui lòng yêu cầu mã mới."})
                     return
                 if not hmac.compare_digest(otp_entry["otp"], otp_input):
@@ -1647,7 +1849,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 RESET_OTPS.pop(username, None)
                 sync_users_json()
 
-            write_audit(username, "patient", ip, "password_reset_success", "forgot_password", HTTPStatus.OK, detail="Patient reset password via phone OTP")
+            write_audit(username, "patient", ip, "password_reset_success", "forgot_password", HTTPStatus.OK, detail="Patient reset password via email OTP")
             self.send_json(HTTPStatus.OK, {"ok": True, "message": "Đổi mật khẩu thành công. Vui lòng đăng nhập bằng mật khẩu mới."})
             return
 
@@ -1716,7 +1918,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             attending_doctor = str(data.get("attending_doctor", sess.get("full_name") or sess["username"])).strip()
 
             if not re.match(r"^[A-Z0-9\-]{4,24}$", record_id):
-                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Mã hồ sơ không hợp lệ (ví dụ: DEMO-017)."})
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Mã hồ sơ không hợp lệ (ví dụ: DEMO-037)."})
                 return
             if not full_name or not (1900 <= birth_year <= datetime.now().year) or not diagnosis:
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Vui lòng nhập đầy đủ Họ tên, Năm sinh hợp lệ và Chẩn đoán."})
@@ -1789,9 +1991,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                             phone,
                             address,
                             site,
-                            diagnosis,
-                            treatment_plan,
-                            care_note,
+                            *(encrypt_phi("medical_records", c, {"id": record_id}, new_obj[c]) for c in PHI_COLUMNS["medical_records"][0]),
                             attending_doctor,
                             now_iso,
                             sess["username"],
@@ -1939,7 +2139,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                             doctor_name,
                             appointment_date,
                             appointment_time,
-                            reason,
+                            encrypt_phi("appointments", "reason", {"user_id": sess["user_id"], "appointment_date": appointment_date}, reason),
                             ip,
                             now_iso,
                         ),
@@ -2000,6 +2200,10 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             phone = str(data.get("phone", "")).strip()
             address = str(data.get("address", "")).strip()
             linked_patient_id = str(data.get("linked_patient_id", "")).strip() or None
+            email = str(data.get("email", "")).strip()
+            if email and not EMAIL_PATTERN.match(email):
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Địa chỉ email không hợp lệ."})
+                return
 
             if not re.match(r"^[a-zA-Z0-9_.\-]{3,32}$", new_username):
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Tên tài khoản không hợp lệ (3-32 ký tự chữ, số, gạch dưới)."})
@@ -2023,10 +2227,10 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     cur = conn.execute(
                         """
                         INSERT INTO users
-                        (username, role, password_salt, password_hash, full_name, department, birth_year, phone, address, linked_patient_id, is_active, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                        (username, role, password_salt, password_hash, full_name, department, birth_year, phone, address, linked_patient_id, email, is_active, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                         """,
-                        (new_username, new_role, salt_hex, hash_hex, full_name, department, birth_year, phone, address, linked_patient_id, now_iso, now_iso),
+                        (new_username, new_role, salt_hex, hash_hex, full_name, department, birth_year, phone, address, linked_patient_id, email, now_iso, now_iso),
                     )
                     new_uid = cur.lastrowid
                     conn.commit()
@@ -2043,6 +2247,90 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 detail=f"Created user id={new_uid} role={new_role} dept={department}",
             )
             self.send_json(HTTPStatus.CREATED, {"ok": True, "id": new_uid, "username": new_username, "role": new_role, "department": department})
+            return
+
+        # GỬI THÔNG BÁO QUA EMAIL (POST /api/notifications): Bác sĩ gửi cho 1 bệnh nhân; Admin được gửi thêm cho tất cả
+        if path == "/api/notifications":
+            sess = self.current_session()
+            if not sess:
+                self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Chưa đăng nhập."})
+                return
+            if not self.verify_csrf(sess):
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "CSRF token không hợp lệ."})
+                return
+            if sess["role"] not in ("doctor", "admin"):
+                write_audit(sess["username"], sess["role"], ip, "access_denied", "send_notification", HTTPStatus.FORBIDDEN, user_id=sess["user_id"])
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Chỉ Bác sĩ hoặc Admin được gửi thông báo."})
+                return
+            data = self.read_json_body()
+            if not data:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Dữ liệu không hợp lệ."})
+                return
+            recipient = str(data.get("recipient", "")).strip()
+            kind = str(data.get("kind", "general")).strip()
+            subject = str(data.get("subject", "")).strip()
+            message = str(data.get("message", "")).strip()
+            date_str = str(data.get("followup_date", "")).strip()
+            time_str = str(data.get("followup_time", "")).strip()
+
+            if kind not in ("general", "followup") or not recipient:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Vui lòng chọn người nhận và loại thông báo."})
+                return
+            if len(subject) > 150 or len(message) > 2000:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Tiêu đề hoặc nội dung vượt quá độ dài cho phép."})
+                return
+            if kind == "followup":
+                # strptime ném ValueError khi sai định dạng -> _guard_handler trả 400
+                followup = datetime.strptime(date_str, "%Y-%m-%d").date()
+                if time_str:
+                    datetime.strptime(time_str, "%H:%M")
+                if followup < datetime.now().date():
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Ngày tái khám không được ở trong quá khứ."})
+                    return
+                subject = subject or f"Nhắc lịch tái khám ngày {followup.strftime('%d/%m/%Y')}"
+            elif not subject or not message:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Thông báo chung cần có tiêu đề và nội dung."})
+                return
+            if recipient == "all_patients" and sess["role"] != "admin":
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "Chỉ Admin được gửi thông báo cho toàn bộ bệnh nhân."})
+                return
+            if not mail_enabled():
+                self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Hệ thống chưa cấu hình gửi email."})
+                return
+
+            query = "SELECT full_name, email FROM users WHERE role = 'patient' AND is_active = 1"
+            with sqlite3.connect(DB_PATH, timeout=10) as conn:
+                if recipient == "all_patients":
+                    targets = conn.execute(query).fetchall()
+                else:
+                    targets = conn.execute(query + " AND username = ?", (recipient,)).fetchall()
+            if not targets:
+                self.send_json(HTTPStatus.NOT_FOUND, {"error": "Không tìm thấy bệnh nhân nhận thông báo."})
+                return
+
+            sent = failed = no_email = 0
+            # shortcut: gửi tuần tự ngay trong request, cần hàng đợi khi số bệnh nhân lên tới hàng trăm
+            for full_name, email in targets:
+                if not email:
+                    no_email += 1
+                    continue
+                body = f"Xin chào {full_name},\n\n"
+                if kind == "followup":
+                    body += f"Bạn có lịch tái khám {('lúc ' + time_str + ' ') if time_str else ''}ngày {followup.strftime('%d/%m/%Y')}.\n\n"
+                body += (message + "\n\n" if message else "") + f"Người gửi: {sess.get('full_name') or sess['username']}"
+                if send_email(email, f"MediCare: {subject}", body):
+                    sent += 1
+                else:
+                    failed += 1
+
+            status = HTTPStatus.OK if sent else (HTTPStatus.BAD_GATEWAY if failed else HTTPStatus.BAD_REQUEST)
+            # Không ghi nội dung thư vào nhật ký vì có thể chứa thông tin sức khoẻ
+            write_audit(
+                sess["username"], sess["role"], ip, "notification_sent" if sent else "notification_failed",
+                f"{kind}:{recipient}", status, user_id=sess["user_id"], detail=f"sent={sent} failed={failed} no_email={no_email}",
+            )
+            summary = f"Đã gửi {sent} email" + (f", lỗi {failed}" if failed else "") + (f", {no_email} bệnh nhân chưa có Gmail" if no_email else "") + "."
+            self.send_json(status, {"ok": bool(sent), "sent": sent, "failed": failed, "no_email": no_email, ("message" if sent else "error"): summary})
             return
 
         # 6. CỔNG TIẾP NHẬN THIẾT BỊ Y TẾ IoMT (POST /api/iomt/telemetry)
@@ -2118,12 +2406,30 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Họ tên và năm sinh không hợp lệ."})
                 return
 
+            with sqlite3.connect(DB_PATH, timeout=10) as conn:
+                current = conn.execute("SELECT email, password_salt, password_hash FROM users WHERE id = ?", (sess["user_id"],)).fetchone()
+            email = str(data.get("email", current[0])).strip()
+            if email and not EMAIL_PATTERN.match(email):
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Địa chỉ email không hợp lệ."})
+                return
+            # Email là nơi nhận OTP, nên đổi email phải xác nhận mật khẩu (chống chiếm tài khoản qua phiên bị bỏ quên)
+            if email != current[0]:
+                mac = self.client_mac()
+                if check_mac_ips_block(mac)[0]:
+                    self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Thiết bị đang bị tạm khoá, vui lòng thử lại sau."})
+                    return
+                if not verify_password(str(data.get("current_password", "")), current[1], current[2]):
+                    record_mac_auth_failure(mac, ip, sess["username"])
+                    write_audit(sess["username"], sess["role"], ip, "access_denied", "change_email", HTTPStatus.FORBIDDEN, user_id=sess["user_id"])
+                    self.send_json(HTTPStatus.FORBIDDEN, {"error": "Cần nhập đúng mật khẩu hiện tại để đổi email."})
+                    return
+
             now_iso = utc_now_iso()
             with LOCK:
                 with sqlite3.connect(DB_PATH, timeout=10) as conn:
                     conn.execute(
-                        "UPDATE users SET full_name = ?, birth_year = ?, phone = ?, address = ?, updated_at = ? WHERE id = ?",
-                        (full_name, birth_year, phone, address, now_iso, sess["user_id"]),
+                        "UPDATE users SET full_name = ?, birth_year = ?, phone = ?, address = ?, email = ?, updated_at = ? WHERE id = ?",
+                        (full_name, birth_year, phone, address, email, now_iso, sess["user_id"]),
                     )
                     if sess.get("linked_patient_id"):
                         conn.execute(
@@ -2143,7 +2449,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 user_id=sess["user_id"],
             )
-            self.send_json(HTTPStatus.OK, {"ok": True, "full_name": full_name, "birth_year": birth_year, "phone": phone, "address": address})
+            self.send_json(HTTPStatus.OK, {"ok": True, "full_name": full_name, "birth_year": birth_year, "phone": phone, "address": address, "email": email})
             return
 
         # 2. XÁC NHẬN HOẶC BÁO HỦY LỊCH HẸN KHÁM (PUT /api/appointments/<id>/status)
@@ -2236,6 +2542,9 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 user_id=sess["user_id"],
                 detail=f"Doctor {assigned_doc_user} set status={new_status} on {appt['appointment_date']} {appt['appointment_time']}",
             )
+            if appt["status"] != new_status:
+                # Gửi ở luồng phụ để bác sĩ không phải chờ máy chủ mail
+                threading.Thread(target=email_appointment_status, args=(dict(appt), new_status, assigned_doc_name), daemon=True).start()
             self.send_json(
                 HTTPStatus.OK,
                 {
@@ -2333,7 +2642,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                         )
                         return
 
-                    old_obj = dict(old_row)
+                    old_obj = decrypt_row("medical_records", old_row)
                     full_name = str(data.get("full_name", old_obj["full_name"])).strip()
                     birth_year = int(data.get("birth_year", old_obj["birth_year"]) or old_obj["birth_year"])
                     phone = str(data.get("phone", old_obj["phone"])).strip()
@@ -2370,9 +2679,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                             phone,
                             address,
                             site,
-                            diagnosis,
-                            treatment_plan,
-                            care_note,
+                            *(encrypt_phi("medical_records", c, {"id": patient_id}, new_obj[c]) for c in PHI_COLUMNS["medical_records"][0]),
                             attending_doctor,
                             now_iso,
                             sess["username"],
@@ -2444,6 +2751,10 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     department = str(data.get("department", u["department"])).strip()
                     is_active = int(data.get("is_active", u["is_active"]))
                     linked_pid = data.get("linked_patient_id", u["linked_patient_id"])
+                    email = str(data.get("email", u["email"])).strip()
+                    if email and not EMAIL_PATTERN.match(email):
+                        self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Địa chỉ email không hợp lệ."})
+                        return
 
                     salt_hex, hash_hex = u["password_salt"], u["password_hash"]
                     if data.get("password"):
@@ -2457,10 +2768,10 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     conn.execute(
                         """
                         UPDATE users
-                        SET role = ?, password_salt = ?, password_hash = ?, full_name = ?, department = ?, linked_patient_id = ?, is_active = ?, updated_at = ?
+                        SET role = ?, password_salt = ?, password_hash = ?, full_name = ?, department = ?, linked_patient_id = ?, email = ?, is_active = ?, updated_at = ?
                         WHERE username = ?
                         """,
-                        (new_role, salt_hex, hash_hex, full_name, department, linked_pid, is_active, now_iso, target_uname),
+                        (new_role, salt_hex, hash_hex, full_name, department, linked_pid, email, is_active, now_iso, target_uname),
                     )
                     conn.commit()
                 sync_users_json()
@@ -2531,7 +2842,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     if not old_row:
                         self.send_json(HTTPStatus.NOT_FOUND, {"error": "Không tìm thấy hồ sơ bệnh án."})
                         return
-                    old_obj = dict(old_row)
+                    old_obj = decrypt_row("medical_records", old_row)
                     conn.execute("DELETE FROM medical_records WHERE id = ?", (patient_id,))
                     diff_meta = compute_diff_and_log_revision(
                         conn,

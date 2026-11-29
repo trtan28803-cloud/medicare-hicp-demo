@@ -19,4 +19,5 @@ sudo openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 \
 
 rm -f "$TMP_DB"
 sudo chmod 400 "${BACKUP_DIR}/ehr_${TIMESTAMP}.db.enc"
+echo "[!] Bản sao lưu KHÔNG chứa khoá mã hoá bệnh án (/etc/hicp-ehr/phi.key). Hãy cất khoá ở nơi khác."
 echo "[+] Đã sao lưu và mã hóa AES-256 thành công: ${BACKUP_DIR}/ehr_${TIMESTAMP}.db.enc"

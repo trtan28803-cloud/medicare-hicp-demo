@@ -1,7 +1,7 @@
 # MediCare EHR (HICP & Zero Trust) — Tài liệu duy nhất của dự án
 
 Đồ án tốt nghiệp: mô hình mạng y tế an toàn đa chi nhánh (Site-to-Site VPN, IDS/IPS, DLP, SIEM) theo khung **HICP (HHS 405(d))** và **Zero Trust / Least Privilege**.
-Ứng dụng là một máy chủ EHR giả lập viết bằng **Python thuần (chỉ thư viện chuẩn, không cần `pip install`)**, lưu dữ liệu bằng SQLite, giao diện HTML/CSS/JS thuần.
+Ứng dụng là một máy chủ EHR giả lập viết bằng **Python** (thư viện chuẩn và duy nhất một gói ngoài là `cryptography`), lưu dữ liệu bằng SQLite, giao diện HTML/CSS/JS thuần.
 
 ---
 
@@ -11,7 +11,8 @@
 hicp-demo/
 ├── app.py                 # Backend (HTTP server, Auth, RBAC, IDS/IPS theo MAC, OTP, Audit, Lịch hẹn, IoMT, DLP)
 ├── static/                # Giao diện: index.html, app.js, style.css
-├── data_vault/users.json  # Tài khoản mẫu (ehr.db và audit.jsonl do app tự tạo khi chạy)
+├── data_vault/users.json  # Tài khoản mẫu; 36 bệnh án giả lập DEMO-001..036 nằm trong app.py
+│                          # (ehr.db và audit.jsonl do app tự tạo khi chạy)
 ├── scripts/
 │   ├── install-ubuntu.sh        # Cài trọn gói lên Ubuntu Server (systemd + Wazuh)
 │   ├── setup.py                 # Khởi tạo 7 tài khoản mặc định
@@ -25,7 +26,7 @@ hicp-demo/
 
 ## 2. Chạy nhanh
 
-Yêu cầu: Python 3.9+ (đã thử trên 3.13).
+Yêu cầu: Python 3.8+ và `cryptography` (Ubuntu: `sudo apt install python3-cryptography`; máy khác: `pip install cryptography`). Đã thử trên 3.13 với bản này.
 
 ```bash
 # Chạy thử trên máy cá nhân (Windows/Linux)
@@ -36,7 +37,7 @@ HICP_PORT=8080 HICP_DATA_DIR=./data python3 app.py     # mở http://127.0.0.1:8
 python3 scripts/test-app.py        # kết quả mong đợi: dòng "PASS: ..."
 
 # Cài lên Ubuntu Server (VMware) — chạy cổng 80 qua systemd
-sudo bash scripts/install-ubuntu.sh
+sudo bash scripts/install-ubuntu.sh          # giữ dữ liệu cũ; thêm --reset để xoá sạch
 wget -qO- http://127.0.0.1/health  # {"status": "ok", ...}
 ```
 
@@ -50,6 +51,11 @@ wget -qO- http://127.0.0.1/health  # {"status": "ok", ...}
 | `HICP_IOMT_KEY`, `HICP_MFA_SECRET`, `REQUIRE_MFA` | khoá mẫu trong mã, `0` | Khoá thiết bị IoMT, bí mật MFA |
 | `TRUST_LOCAL_PROXY` | `0` | `1` khi đứng sau nginx/Cloudflare: tin `X-Forwarded-For`/`CF-Connecting-IP`, bật cờ `Secure` + HSTS |
 | `HICP_TLS_CERT`, `HICP_TLS_KEY` | rỗng | Bật HTTPS trực tiếp trong app |
+| `HICP_PHI_KEY_FILE` | `<DATA_DIR>/phi.key` (tự tạo) | Khoá mã hoá bệnh án. Service dùng `/etc/hicp-ehr/phi.key` |
+| `HICP_SMTP_USER`, `HICP_SMTP_PASSWORD` | rỗng | Gmail gửi thư và **Mật khẩu ứng dụng** |
+| `HICP_SMTP_HOST`, `HICP_SMTP_PORT` | `smtp.gmail.com`, `587` | Máy chủ SMTP (STARTTLS) |
+| `HICP_OTP_RESEND_SECONDS` | `60` | Giãn cách giữa hai lần xin OTP |
+| `HICP_MAIL_OUTBOX` | rỗng | Chỉ để kiểm thử: ghi thư ra thư mục thay vì gửi |
 | `HICP_SESSION_TIMEOUT` | `900` | Hết phiên (giây) |
 | `HICP_IDS_WARN_WINDOW/THRESHOLD` | `300` / `2` | Cảnh báo IDS: ≥2 lần sai trong 5 phút |
 | `HICP_IPS_FAIL_WINDOW/THRESHOLD` | `600` / `5` | Khóa IPS: ≥5 lần sai trong 10 phút |
@@ -65,7 +71,7 @@ wget -qO- http://127.0.0.1/health  # {"status": "ok", ...}
 | `admin` | Quản trị | `Admin@Hicp2026!` | Quản lý tài khoản, xem lịch sử sửa (`/api/revisions`), danh sách đen MAC, nhật ký. **Cấm tuyệt đối chạm hồ sơ bệnh án (403, Rule 100517)** |
 | `doctor`, `doctor_timmach`, `doctor_noitiet`, `doctor_tmh` | Bác sĩ (Nội TQ / Tim mạch / Nội tiết / TMH) | `Doctor@Hicp2026!` | CRUD bệnh án, xuất CSV, xác nhận/báo huỷ lịch hẹn, xem lịch tuần. Không xem lịch sử sửa |
 | `nurse` | Y tá | `Nurse@Hicp2026!` | Chỉ đọc bệnh án và lịch bác sĩ; thêm/sửa/xoá bị 403 (Rule 100518) |
-| `patient` | Bệnh nhân (`DEMO-001`) | `Patient@Hicp2026!` | Xem bệnh án của mình, sửa hồ sơ cá nhân, đặt lịch, tự khôi phục mật khẩu qua SĐT `0901000001` + OTP |
+| `patient` | Bệnh nhân (`DEMO-001`) | `Patient@Hicp2026!` | Xem bệnh án của mình, sửa hồ sơ cá nhân, đặt lịch, tự khôi phục mật khẩu (SĐT `0901000001` + OTP gửi về Gmail đã khai báo) |
 
 ## 4. Tính năng bảo mật
 
@@ -75,7 +81,7 @@ wget -qO- http://127.0.0.1/health  # {"status": "ok", ...}
 | 2 | Băm mật khẩu | PBKDF2-HMAC-SHA256, 200.000 vòng, so sánh hằng thời gian |
 | 3 | RBAC và cô lập PHI | 4 vai trò, Admin bị chặn khỏi bệnh án |
 | 4 | Y tá chỉ đọc | Mọi ghi vào bệnh án/lịch hẹn bị 403 |
-| 5 | Quên mật khẩu bệnh nhân | SĐT + OTP 6 số (hiệu lực 180s, tối đa 5 lần thử), chỉ cho vai trò patient |
+| 5 | Quên mật khẩu bệnh nhân | Xác nhận username + SĐT, OTP 6 số **gửi qua Gmail** (hiệu lực 180s, tối đa 5 lần thử, xin lại sau 60s), chỉ cho vai trò patient |
 | 6 | Audit trail | Diff trước/sau, ghi user, IP, thời gian; chỉ Admin xem |
 | 7 | Lưu trữ + cooldown | Giữ mọi bản sửa 15 ngày, quá hạn giữ 2 bản gần nhất; lưu liên tiếp <60s trả 429 |
 | 8 | Đặt lịch | Khung 07:00–15:00, trước ≥30 phút, 1 lịch/ngày/tài khoản, chống trùng giờ bác sĩ (409) |
@@ -83,13 +89,38 @@ wget -qO- http://127.0.0.1/health  # {"status": "ok", ...}
 | 10 | Chống giả mạo IP | Bỏ qua `X-Real-IP` giả khi `TRUST_LOCAL_PROXY=0` |
 | 11 | DLP | Xuất CSV >2 lần/5 phút bị 429; Suricata bắt DNS Tunneling (SID 1001003) |
 | 12 | IoMT và sao lưu | Cổng `/api/iomt/telemetry` xác thực bằng `X-Medical-Device-Key`; backup AES-256 |
+| 13 | Mã hoá bệnh án | AES-256-GCM cho chẩn đoán, phác đồ, ghi chú, lịch sử sửa và lý do khám (xem mục 4A) |
+| 14 | Thông báo qua Gmail | Nhắc tái khám, thông báo chung, tự báo khi lịch được xác nhận hoặc huỷ (xem mục 4B) |
 
 Sự kiện ghi ra `audit.jsonl` (JSON Lines) để Wazuh thu thập, ví dụ: `admin_phi_access_blocked`, `rbac_medical_record_violation`, `ids_bruteforce_warning`, `ips_mac_temp_blocked`, `record_save_cooldown_blocked`, `appointment_*`, `password_reset_*`, `iomt_alert`, `dlp_export_blocked`. Mật khẩu không bao giờ được ghi vào log (có kiểm thử).
+
+## 4A. Mã hoá bệnh án
+
+- Được mã hoá trong `ehr.db`: `medical_records` (chẩn đoán, phác đồ, ghi chú), `record_revisions` (giá trị cũ/mới, tóm tắt), `appointments.reason`. Họ tên, SĐT, địa chỉ vẫn lưu dạng rõ.
+- Mỗi giá trị gắn với đúng bảng, cột và hồ sơ của nó, nên không thể chép bản mã sang hồ sơ khác.
+- Dữ liệu cũ được mã hoá tự động ở lần khởi động đầu. **Sao lưu `ehr.db` trước khi nâng cấp**; sau khi mã hoá, bản app cũ không đọc được.
+- **Khoá `/etc/hicp-ehr/phi.key` phải được sao lưu riêng.** Mất khoá là mất toàn bộ bệnh án. Thiếu khoá hoặc sai khoá thì app từ chối khởi động.
+- Giới hạn: bảo vệ file CSDL và bản sao lưu bị lấy cắp. Không chống được người đã chiếm quyền root hoặc tài khoản bác sĩ. File CSV xuất ra là bản rõ.
+
+## 4B. Gmail: OTP và thông báo
+
+1. Bật Xác minh 2 bước cho tài khoản Google, rồi tạo **Mật khẩu ứng dụng** (App password).
+2. Trên server: `sudo nano /etc/hicp-ehr/app.env`, bỏ dấu `#` và điền `HICP_SMTP_USER`, `HICP_SMTP_PASSWORD`; sau đó `sudo systemctl restart hicp-ehr`.
+3. pfSense phải cho server (`10.20.10.50`) đi ra Internet qua **TCP 587** và phân giải DNS.
+4. Khai báo Gmail cho bệnh nhân: Admin nhập ở *Quản lý tài khoản*, hoặc bệnh nhân tự nhập ở *Thông tin cá nhân* (cần mật khẩu hiện tại).
+
+| Ai | Gửi được gì |
+| :-- | :-- |
+| Bác sĩ | Nhắc tái khám hoặc thông báo cho từng bệnh nhân (mục *Gửi thông báo*) |
+| Admin | Như bác sĩ, thêm gửi cho toàn bộ bệnh nhân |
+| Tự động | Email khi bác sĩ xác nhận hoặc huỷ lịch (không kèm lý do khám) |
+
+Không ghi chẩn đoán hay đơn thuốc vào email. Nội dung thư không được ghi vào nhật ký. Chưa cấu hình Gmail thì chức năng quên mật khẩu và thông báo bị tắt.
 
 ## 5. Kiểm thử
 
 `scripts/test-app.py` khởi động server thật trên cổng ngẫu nhiên với dữ liệu tạm, rồi kiểm tra: static file và chống path traversal, RBAC cả 4 vai trò, OTP, đặt lịch (khung giờ, giới hạn, xác nhận/huỷ), cooldown 429, retention 15 ngày, IDS/IPS (cảnh báo, khóa, tái phạm, tài khoản vẫn dùng được từ MAC khác), chống giả IP, IoMT sai khóa, và đủ 16 sự kiện audit cần thiết.
-Lần chạy gần nhất (18/11/2026, Python 3.13): **PASS**. Chưa chạy `node --check static/app.js` vì máy chưa cài Node.
+Bản hiện tại còn kiểm tra mã hoá trong file CSDL, từ chối sai khoá, OTP qua email (ghi ra thư mục thử) và phân quyền thông báo. Chưa thử gửi qua Gmail thật.
 
 ## 6. Hạ tầng lab (VMware)
 
@@ -168,7 +199,8 @@ Khi đứng sau proxy, đặt `TRUST_LOCAL_PROXY=1`. nginx truyền `X-Client-MA
 
 **Triển khai VMware**
 - `install-ubuntu.sh`, `hicp-ehr.service`, `deploy-domain-https.sh` gắn cứng user `trtan`, đường dẫn `/home/trtan/hicp-demo` và IP `10.20.10.50`: cần tham số hoá.
-- `install-ubuntu.sh` chạy `rm -rf /var/lib/hicp-ehr`, **mỗi lần cài lại sẽ xoá sạch dữ liệu**: cần tách thành chế độ cài mới và nâng cấp.
+- Lịch sử chỉnh sửa cho Admin xem được nội dung chẩn đoán cũ/mới, trái với quy định Admin không được xem bệnh án: cần che giá trị lâm sàng.
+- Server chạy múi giờ UTC nên nhận lịch khám đã qua giờ: đặt `timedatectl set-timezone Asia/Ho_Chi_Minh`.
 
 **Chạy trên cloud**
 - Phiên đăng nhập, bộ đếm IDS/IPS, OTP, danh sách MAC bị khóa nằm trong RAM: không chạy được nhiều instance, mất khi khởi động lại. Cần Redis hoặc DB dùng chung.

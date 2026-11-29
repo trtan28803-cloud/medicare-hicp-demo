@@ -15,8 +15,12 @@ echo "[1/6] Dừng dịch vụ hicp-ehr cũ (nếu đang chạy)..."
 systemctl stop hicp-ehr 2>/dev/null || true
 systemctl disable hicp-ehr 2>/dev/null || true
 
-echo "[2/6] Xóa dữ liệu và thư mục cài đặt cũ để làm sạch môi trường..."
-rm -rf /opt/hicp-demo "$DATA_DIR"
+echo "[2/6] Dọn thư mục cài đặt cũ (dữ liệu được GIỮ LẠI, thêm --reset để xoá sạch)..."
+rm -rf /opt/hicp-demo
+if [ "${1:-}" = "--reset" ]; then
+  rm -rf "$DATA_DIR"
+fi
+python3 -c "import cryptography" 2>/dev/null || apt-get install -y python3-cryptography
 if [ "$SOURCE_DIR" != "$TARGET_DIR" ]; then
   rm -rf "$TARGET_DIR"
   mkdir -p "$TARGET_DIR"
@@ -29,7 +33,25 @@ id hicp-ehr >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sb
 mkdir -p "$DATA_DIR"
 
 echo "[4/6] Khởi tạo 4 tài khoản RBAC mặc định (admin, doctor, nurse, patient)..."
-HICP_DATA_DIR="$DATA_DIR" HICP_NONINTERACTIVE="${HICP_NONINTERACTIVE:-1}" python3 "$TARGET_DIR/scripts/setup.py"
+if [ ! -f "$DATA_DIR/ehr.db" ]; then
+  HICP_DATA_DIR="$DATA_DIR" HICP_NONINTERACTIVE="${HICP_NONINTERACTIVE:-1}" python3 "$TARGET_DIR/scripts/setup.py"
+fi
+
+# Khoá mã hoá bệnh án và cấu hình email nằm ngoài thư mục dữ liệu; không bao giờ ghi đè file đã có
+install -d -m 750 -o root -g hicp-ehr /etc/hicp-ehr
+if [ ! -f /etc/hicp-ehr/phi.key ]; then
+  (umask 027; head -c 32 /dev/urandom | base64 > /etc/hicp-ehr/phi.key)
+  echo "[!] Đã tạo khoá /etc/hicp-ehr/phi.key - hãy sao lưu riêng, mất khoá là mất toàn bộ bệnh án."
+fi
+if [ ! -f /etc/hicp-ehr/app.env ]; then
+  printf '# Bỏ dấu # và điền để bật gửi email qua Gmail (dùng Mật khẩu ứng dụng)
+#HICP_SMTP_USER=ten@gmail.com
+#HICP_SMTP_PASSWORD=xxxx xxxx xxxx xxxx
+' > /etc/hicp-ehr/app.env
+fi
+chown root:hicp-ehr /etc/hicp-ehr/phi.key
+chmod 640 /etc/hicp-ehr/phi.key
+chmod 600 /etc/hicp-ehr/app.env
 
 chown -R trtan:hicp-ehr "$TARGET_DIR" 2>/dev/null || chown -R root:hicp-ehr "$TARGET_DIR"
 chmod -R 750 "$TARGET_DIR"
