@@ -44,6 +44,11 @@ async function api(path, method = 'GET', body) {
   return result;
 }
 
+// Chỉ đổi phần chữ, giữ nguyên icon SVG trong nút menu
+function setNavLabel(id, text) {
+  $(id).querySelector('span').textContent = text;
+}
+
 function cell(row, text, className = '') {
   const td = document.createElement('td');
   if (className) td.className = className;
@@ -627,21 +632,21 @@ async function signedIn() {
 
   if (me.role === 'doctor') {
     $('patientsNav').hidden = false;
-    $('patientsNav').textContent = 'Hồ sơ bệnh án';
+    setNavLabel('patientsNav', 'Hồ sơ bệnh án');
     $('scheduleNav').hidden = false;
-    $('scheduleNav').textContent = 'Lịch trình & Lịch hẹn';
+    setNavLabel('scheduleNav', 'Lịch trình & Lịch hẹn');
     $('recordsHeading').textContent = 'Danh sách Hồ sơ Bệnh án';
     $('newRecordBtn').hidden = false;
     $('exportBtn').hidden = false;
   } else if (me.role === 'nurse') {
     $('patientsNav').hidden = false;
-    $('patientsNav').textContent = 'Hồ sơ bệnh án';
+    setNavLabel('patientsNav', 'Hồ sơ bệnh án');
     $('scheduleNav').hidden = false;
-    $('scheduleNav').textContent = 'Lịch trình bác sĩ';
+    setNavLabel('scheduleNav', 'Lịch trình bác sĩ');
     $('recordsHeading').textContent = 'Danh sách Hồ sơ Bệnh án (Chế độ Xem)';
   } else if (me.role === 'patient') {
     $('patientsNav').hidden = false;
-    $('patientsNav').textContent = 'Bệnh án cá nhân';
+    setNavLabel('patientsNav', 'Bệnh án cá nhân');
     $('recordsHeading').textContent = 'Hồ sơ Bệnh án Cá nhân';
     if ($('searchBoxWrap')) $('searchBoxWrap').hidden = true;
     $('profileNav').hidden = false;
@@ -1118,3 +1123,23 @@ $('auditNav').onclick = () => { hideNotice(); loadAudit(); };
 $('auditRefresh').onclick = loadAudit;
 
 signedIn().catch(() => showLogin());
+
+// Theme (Light / Dark Mode)
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  try {
+    localStorage.setItem('medicare-theme', theme);
+  } catch (e) {}
+}
+
+function toggleTheme() {
+  const current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+  applyTheme(current === 'dark' ? 'light' : 'dark');
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const themeBtn = document.getElementById('themeToggleBtn');
+  const loginThemeBtn = document.getElementById('loginThemeToggleBtn');
+  if (themeBtn) themeBtn.addEventListener('click', toggleTheme);
+  if (loginThemeBtn) loginThemeBtn.addEventListener('click', toggleTheme);
+});

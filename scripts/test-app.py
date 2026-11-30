@@ -106,6 +106,13 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         assert request("/")[0] == 200
         assert request("/style.css")[0] == 200
         assert request("/app.js")[0] == 200
+        # Giao diện chỉ được nạp tài nguyên cùng máy chủ, vì CSP chặn script viết trong HTML và nguồn bên ngoài
+        page = request("/")[1].decode("utf-8")
+        assert "<script>" not in page and "https://" not in page
+        for asset in re.findall(r'(?:href|src)="(/[^"]+)"', page):
+            assert request(asset)[0] == 200, asset
+        font = request("/fonts/be-vietnam-pro-vietnamese-400.woff2")
+        assert font[0] == 200 and font[2]["Content-Type"] == "font/woff2"
         assert request("/../../app.py")[0] == 404
         assert request("/api/patients")[0] == 401
         assert request("/api/appointments")[0] == 401

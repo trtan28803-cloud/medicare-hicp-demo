@@ -1524,6 +1524,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             ".html": "text/html; charset=utf-8",
             ".css": "text/css; charset=utf-8",
             ".js": "application/javascript; charset=utf-8",
+            ".woff2": "font/woff2",
         }
         ctype = ext_map.get(target_file.suffix, "application/octet-stream")
         content = target_file.read_bytes()
