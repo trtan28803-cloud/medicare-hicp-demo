@@ -1409,7 +1409,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 {
                     "server_ip": "10.20.10.50",
                     "vlan": "VLAN 20 Server (10.20.10.0/24)",
-                    "vpn_topology": "Site-to-Site WireGuard / IPsec (HQ 192.168.226.133 <-> Branch 192.168.226.134)",
+                    "vpn_topology": "Site-to-Site IPsec IKEv2 chứng chỉ (HQ 192.168.226.133 <-> Branch 192.168.226.134) + OpenVPN truy cập từ xa",
                     "siem_agent": "Wazuh Manager & Localfile JSON Collector (/var/lib/hicp-ehr/audit.jsonl)",
                     "ids_engine": "Suricata NIDS/IPS Ready (/var/log/suricata/eve.json)",
                     "metrics": {

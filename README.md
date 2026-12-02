@@ -133,19 +133,61 @@ Bản hiện tại còn kiểm tra mã hoá trong file CSDL, từ chối sai kho
 | HQ Staff (VLAN 10) | Gateway / Client | `10.10.10.1` / `10.10.10.100` |
 | HQ Server (VLAN 20) | Gateway / Ubuntu (EHR + Wazuh) | `10.20.10.1` / `10.20.10.50` |
 | Branch LAN | Gateway / Client | `10.30.10.1` / `10.30.10.100` |
-| Đường hầm WireGuard | wg0 HQ / Branch | `10.99.99.1/30` / `10.99.99.2/30` |
+| Truy cập từ xa (OpenVPN) | Dải cấp cho bác sĩ | `10.8.0.0/24` (máy chủ `10.8.0.1`) |
 
-### WireGuard Site-to-Site (pfSense 2.7.x)
+### VPN trong lab (pfSense 2.9 CE)
 
-1. Mỗi router: `VPN > WireGuard > Tunnels > Add`, cổng `51820`, sinh khoá, gán địa chỉ tunnel.
-2. Thêm Peer (endpoint là WAN đối diện). Allowed IPs: HQ→Branch `10.99.99.2/32, 10.30.10.0/24`; Branch→HQ `10.99.99.1/32, 10.20.10.0/24, 10.10.10.0/24`.
-3. Gán `tun_wg0` thành interface, tạo Gateway và Static Route cho mạng đối diện.
-4. Ở WAN: cho phép UDP 51820, tắt *Block private networks* và *Block bogon networks*.
-5. Kiểm tra: có *Latest Handshake*; từ Client Branch `curl http://10.20.10.50/health` trả 200.
+Lab dùng hai loại VPN: **Site-to-Site IPsec** giữa trụ sở và chi nhánh, và **OpenVPN** cho bác sĩ truy cập từ ngoài. Cả hai xác thực bằng chứng chỉ do một CA nội bộ cấp.
+
+**CA và chứng chỉ** (`System > Certificates`)
+
+| Tên | Dùng cho | Ghi chú |
+| :-- | :-- | :-- |
+| `MediCare-VPN-CA` | CA gốc | ECDSA P-256, hiệu lực 5 năm, O = `MediCare HICP Lab` |
+| `HQ-IPsec-Cert` | IPsec trụ sở | CN `hq.medicare.vpn`, SAN là IP WAN trụ sở |
+| `Branch-IPsec-Cert-signed` | IPsec chi nhánh | Chi nhánh tự tạo CSR, trụ sở ký; khoá riêng không rời router chi nhánh |
+| `HQ-OpenVPN-Cert` | Máy chủ OpenVPN | CN `openvpn.medicare.vpn` |
+| `bs.quan`, `bs.nam` | Người dùng OpenVPN | Mỗi người một chứng chỉ riêng, cấp từ CA trên |
+
+Hai router phải chạy NTP cho khớp giờ, nếu lệch vài phút thì chứng chỉ mới có thể bị báo "chưa có hiệu lực".
+
+**Site-to-Site IPsec** (`VPN > IPsec`)
+
+- Phase 1: IKEv2, xác thực **Mutual Certificate**, AES-256-GCM (ICV 128), PRF SHA-256, nhóm DH 19 (ECP-256).
+- Phase 2: mạng `10.20.10.0/24` ↔ `10.30.10.0/24`, ESP AES-256-GCM, PFS nhóm 19.
+- Kiểm tra: `Status > IPsec` ở trạng thái Established; log ghi `ECDSA_WITH_SHA256` ở cả hai đầu; từ `Diagnostics > Test Port` của chi nhánh (nguồn VLAN30) tới `10.20.10.50:80` thành công, `:22` thất bại.
+- Đổi cấu hình xong phải **Disconnect rồi Connect** phiên cũ, vì áp dụng không tự thương lượng lại.
+- Khoá chia sẻ (PSK) cũ vẫn còn lưu trong cấu hình nhưng không dùng nữa.
+
+**OpenVPN truy cập từ xa** (`VPN > OpenVPN`)
+
+- Máy chủ `MediCare Remote Access - bac si`: chế độ *Remote Access (SSL/TLS + User Auth)*, cơ sở người dùng nội bộ, UDP 1194 trên WAN, TLS-crypt, chỉ dùng AES-256-GCM, SHA-256, dải `10.8.0.0/24`, tối đa 5 máy, kiểm tra tên người dùng trùng CN chứng chỉ.
+- Chỉ đẩy tuyến tới `10.20.10.50/32`, **không** chuyển toàn bộ lưu lượng khách qua VPN.
+- Luật trên WAN: Pass UDP 1194 tới địa chỉ WAN (bật Log). Luật trên tab OpenVPN: Pass TCP `10.8.0.0/24 → 10.20.10.50` cổng 80 và 443 (Log), rồi **Block any** (Log).
+- Xuất file cho khách bằng gói `openvpn-client-export` (*Most Clients*). File `.ovpn` chứa khoá riêng của người dùng nên chỉ chuyển tận tay, không đưa lên chat, Drive hay git, và xoá khi dùng xong.
+- Mật khẩu người dùng VPN do chủ dự án tự đặt, không lưu trong tài liệu.
+
+**Thu hồi chứng chỉ**
+
+`System > Certificates > Revocation`: tạo `MediCare-VPN-CRL` cho CA, thêm chứng chỉ cần thu hồi (lý do *Privilege Withdrawn*), rồi gán CRL vào máy chủ OpenVPN (mục *Peer Certificate Revocation list*) và lưu. Lưu máy chủ làm khởi động lại dịch vụ và ngắt các phiên đang chạy.
+
+**Đổi khoá TLS-crypt:** trên form máy chủ, xoá nội dung ô TLS Key, lưu một lần để bị báo lỗi, tick *Automatically generate a TLS Key* rồi lưu lại. Sau đó **mọi file `.ovpn` cũ vô hiệu**, phải xuất lại.
+
+**Kết quả kiểm thử (2/12/2026)** từ `Client_Branch`, ngắt card chi nhánh để chỉ còn đường ra ngoài:
+
+| Phép thử | Kết quả |
+| :-- | :-- |
+| `bs.quan` kết nối bằng chứng chỉ và mật khẩu | Thành công, nhận `10.8.0.2`, mã hoá AES-256-GCM |
+| Truy cập `10.20.10.50` cổng 80 và 443 | Cho qua |
+| Truy cập `10.20.10.50` cổng 22 | Bị chặn |
+| Trang quản trị router `10.20.10.1:80` (kể cả khi tự thêm tuyến) | Bị chặn |
+| `bs.nam` sau khi bị thu hồi | Bị từ chối: `certificate revoked`, `TLS handshake failed` |
+
+Không có đường hầm dự phòng: chưa làm WireGuard cùng định tuyến động, vì IPsec kiểu policy-based không tự chuyển đường (cần VTI).
 
 ### Firewall (Default Deny, thứ tự trên xuống, bật Log)
 
-HQ (interface WG/IPsec): Pass TCP `10.30.10.0/24 → 10.20.10.50:80,443`; Pass UDP 53 tới `10.20.10.50`; **Block** `10.30.10.0/24 → 10.10.10.0/24`; Block any còn lại. Branch: chỉ Pass web tới `10.20.10.50` và Internet cần thiết, Block + Log phần còn lại. **Xoá mọi luật Allow-All trước khi demo.**
+HQ (tab IPsec): Pass TCP `10.30.10.0/24 → 10.20.10.50:80,443`; Pass UDP 53 tới `10.20.10.50`; **Block** `10.30.10.0/24 → 10.10.10.0/24`; Block any còn lại. Branch: chỉ Pass web tới `10.20.10.50` và Internet cần thiết, Block + Log phần còn lại. **Xoá mọi luật Allow-All trước khi demo.**
 
 ### Suricata (IDS)
 
@@ -180,7 +222,7 @@ HQ (interface WG/IPsec): Pass TCP `10.30.10.0/24 → 10.20.10.50:80,443`; Pass U
 2. **IDS**: `nmap -sS -p 1-1000 10.20.10.50` cho SID 1001002 (Rule 100521); `curl http://10.20.10.50/demo/ids-probe` cho Rule 100520; `ping -f -c 200 10.20.10.50` cho Rule 100523. Lưu ý: nếu firewall chặn ICMP thì Suricata sau firewall không thấy.
 3. **DLP**: `python3 scripts/dns-lab.py --resolver 10.20.10.50` cho Rule 100522; Doctor xuất CSV 3 lần thì lần 3 bị 429; sai mật khẩu 5 lần từ Branch thì cảnh báo rồi khóa thiết bị, máy khác vẫn đăng nhập được.
 
-**Checklist trước buổi bảo vệ:** `/health` 200; IDS/IPS MAC (401 rồi 429, không lộ MAC); OTP bệnh nhân; Admin bị 403 ở `/api/patients`; Doctor CRUD; Nurse chỉ đọc; đặt lịch pending → confirmed/cancelled; cooldown 429 và retention; DLP/DNS Tunneling; VPN + firewall + HTTPS (`scripts/deploy-domain-https.sh --lab-https`). Minh chứng nên chụp: VMware Virtual Network Editor, WireGuard handshake, firewall rules và log, Suricata alert, Wazuh Dashboard Rule 100520–100523, giao diện từng vai trò, và dòng `PASS` của `test-app.py`.
+**Checklist trước buổi bảo vệ:** `/health` 200; IDS/IPS MAC (401 rồi 429, không lộ MAC); OTP bệnh nhân; Admin bị 403 ở `/api/patients`; Doctor CRUD; Nurse chỉ đọc; đặt lịch pending → confirmed/cancelled; cooldown 429 và retention; DLP/DNS Tunneling; VPN + firewall + HTTPS (`scripts/deploy-domain-https.sh --lab-https`). Minh chứng nên chụp: VMware Virtual Network Editor, `Status > IPsec` Established, `Status > OpenVPN` có `bs.quan`, log `certificate revoked` của `bs.nam`, firewall rules và log, Suricata alert, Wazuh Dashboard Rule 100520–100523, giao diện từng vai trò, và dòng `PASS` của `test-app.py`.
 
 ## 8. HTTPS và tên miền thật
 
