@@ -8,7 +8,15 @@ import json
 import os
 import re
 import secrets
+import sys
 from pathlib import Path
+
+# Console Windows hoặc locale không phải UTF-8 sẽ lỗi khi in tiếng Việt
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 DATA_DIR = Path(os.environ.get("HICP_DATA_DIR", os.environ.get("HICP_DATA", "/var/lib/hicp-ehr")))
 USERS_PATH = DATA_DIR / "users.json"

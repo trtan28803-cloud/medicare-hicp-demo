@@ -1,0 +1,3 @@
+# Luôn xuất file với xuống dòng LF (kể cả khi git archive trên Windows), nếu không script .sh sẽ lỗi trên Linux
+* text=auto eol=lf
+*.woff2 binary

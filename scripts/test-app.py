@@ -18,9 +18,19 @@ from pathlib import Path
 # Ngày đặt lịch luôn là "ngày mai" để không phụ thuộc thời điểm chạy test
 BOOK_DATE = (date.today() + timedelta(days=1)).isoformat()
 
+# Console Windows hoặc locale không phải UTF-8 sẽ lỗi khi in tiếng Việt
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 root = Path(__file__).resolve().parents[1]
 
-with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+# ignore_cleanup_errors chỉ có từ Python 3.10 (cần trên Windows khi file CSDL còn bị giữ)
+CLEANUP = {"ignore_cleanup_errors": True} if sys.version_info >= (3, 10) else {}
+
+with tempfile.TemporaryDirectory(**CLEANUP) as tmp:
     data_dir = Path(tmp)
     password = "TestPassword123!"
 

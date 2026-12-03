@@ -6,10 +6,10 @@ After=network.target
 Type=simple
 User=hicp-ehr
 Group=hicp-ehr
-WorkingDirectory=/home/trtan/hicp-demo
+WorkingDirectory=/opt/hicp-ehr
 Environment=HICP_PHI_KEY_FILE=/etc/hicp-ehr/phi.key
 EnvironmentFile=-/etc/hicp-ehr/app.env
-ExecStart=/usr/bin/python3 /home/trtan/hicp-demo/app.py
+ExecStart=/usr/bin/python3 /opt/hicp-ehr/app.py
 Restart=always
 RestartSec=3
 

@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_DIR="/home/trtan/hicp-demo"
-if [ ! -d "$PROJECT_DIR" ]; then
+SYSTEMD_UNIT="/etc/systemd/system/hicp-ehr.service"
+# Thư mục ứng dụng: lấy theo HICP_INSTALL_DIR, hoặc theo dịch vụ đã cài, hoặc thư mục chứa script
+PROJECT_DIR="${HICP_INSTALL_DIR:-}"
+if [ -z "$PROJECT_DIR" ] && [ -f "$SYSTEMD_UNIT" ]; then
+  PROJECT_DIR="$(sed -n 's/^WorkingDirectory=//p' "$SYSTEMD_UNIT" | head -n1)"
+fi
+if [ -z "$PROJECT_DIR" ] || [ ! -f "$PROJECT_DIR/app.py" ]; then
   PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 fi
+# Địa chỉ IP của máy chủ (dùng cho chứng chỉ và Nginx); đặt HICP_SERVER_IP nếu máy có nhiều card mạng
+SERVER_IP="${HICP_SERVER_IP:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
+SERVER_IP="${SERVER_IP:-127.0.0.1}"
 
 TLS_DIR="/etc/hicp-tls"
 WAZUH_DASHBOARD_CFG="/etc/wazuh-dashboard/opensearch_dashboards.yml"
-SYSTEMD_UNIT="/etc/systemd/system/hicp-ehr.service"
 NGINX_SITE_AVAIL="/etc/nginx/sites-available/medicare-https.conf"
 NGINX_SITE_ENABLED="/etc/nginx/sites-enabled/medicare-https.conf"
 
@@ -16,6 +23,13 @@ require_root() {
   if [ "$(id -u)" -ne 0 ]; then
     echo "[!] Vui lòng chạy script với quyền root (sudo):"
     echo "    sudo bash $0 $*"
+    exit 1
+  fi
+}
+
+require_installed() {
+  if [ ! -f "$SYSTEMD_UNIT" ] || [ ! -f /etc/hicp-ehr/phi.key ]; then
+    echo "[!] Chưa cài ứng dụng. Chạy trước: sudo bash scripts/install-ubuntu.sh"
     exit 1
   fi
 }
@@ -84,6 +98,8 @@ WorkingDirectory=${PROJECT_DIR}
 Environment="HICP_HOST=127.0.0.1"
 Environment="HICP_PORT=8080"
 Environment="TRUST_LOCAL_PROXY=1"
+Environment="HICP_PHI_KEY_FILE=/etc/hicp-ehr/phi.key"
+EnvironmentFile=-/etc/hicp-ehr/app.env
 ExecStart=/usr/bin/python3 ${PROJECT_DIR}/app.py
 Restart=always
 RestartSec=3
@@ -107,13 +123,13 @@ EOF
 # Bước C: Khởi tạo chứng chỉ SSL/TLS (Self-Signed SAN) cho Lab & Nginx
 generate_self_signed_tls() {
   local domain_extra="${1:-medicare.local}"
-  echo "[*] Khởi tạo chứng chỉ TLS tại $TLS_DIR (Hỗ trợ SAN cho 10.20.10.50 & $domain_extra)..."
+  echo "[*] Khởi tạo chứng chỉ TLS tại $TLS_DIR (Hỗ trợ SAN cho $SERVER_IP & $domain_extra)..."
   mkdir -p "$TLS_DIR"
   openssl req -x509 -nodes -newkey rsa:2048 -days 365 \
     -keyout "$TLS_DIR/server.key" \
     -out "$TLS_DIR/server.crt" \
-    -subj "/C=VN/ST=HCMC/L=HCMC/O=MediCare-HICP/CN=10.20.10.50" \
-    -addext "subjectAltName=IP:10.20.10.50,DNS:localhost,DNS:medicare.local,DNS:siem.medicare.local,DNS:medicare.${domain_extra},DNS:siem.${domain_extra}"
+    -subj "/C=VN/ST=HCMC/L=HCMC/O=MediCare-HICP/CN=$SERVER_IP" \
+    -addext "subjectAltName=IP:$SERVER_IP,DNS:localhost,DNS:medicare.local,DNS:siem.medicare.local,DNS:medicare.${domain_extra},DNS:siem.${domain_extra}"
   chmod 600 "$TLS_DIR/server.key"
   chmod 644 "$TLS_DIR/server.crt"
   echo "[+] Đã tạo chứng chỉ TLS: $TLS_DIR/server.crt & $TLS_DIR/server.key"
@@ -125,7 +141,7 @@ configure_nginx_reverse_proxy() {
   local medicare_host="medicare.${base_domain}"
   local siem_host="siem.${base_domain}"
   if [ "$base_domain" = "medicare.local" ]; then
-    medicare_host="10.20.10.50 medicare.local"
+    medicare_host="medicare.local"
     siem_host="siem.medicare.local"
   fi
 
@@ -138,7 +154,7 @@ configure_nginx_reverse_proxy() {
 # Tự động sinh bởi deploy-domain-https.sh
 server {
     listen 80;
-    server_name 10.20.10.50 ${medicare_host} _;
+    server_name ${SERVER_IP} ${medicare_host} _;
 
     # Giữ nguyên endpoint /demo/ids-probe chạy HTTP thuần để Suricata IDS (VLAN 20)
     # đọc được chuỗi "HICP-IDS-TEST" và kích hoạt cảnh báo SID 1001001.
@@ -164,7 +180,7 @@ server {
 # Subdomain 1: Hệ thống Bệnh viện MediCare (HTTPS 443 -> 127.0.0.1:8080)
 server {
     listen 443 ssl http2;
-    server_name 10.20.10.50 ${medicare_host};
+    server_name ${SERVER_IP} ${medicare_host};
 
     ssl_certificate     ${TLS_DIR}/server.crt;
     ssl_certificate_key ${TLS_DIR}/server.key;
@@ -294,7 +310,8 @@ rollback_to_http() {
   echo "[*] Đang khôi phục về chế độ HTTP cổng 80 trực tiếp..."
   systemctl stop nginx 2>/dev/null || true
   rm -f "$NGINX_SITE_ENABLED"
-  install -m 644 "$PROJECT_DIR/deploy/hicp-ehr.service" "$SYSTEMD_UNIT"
+  sed "s|/opt/hicp-ehr|$PROJECT_DIR|g" "$PROJECT_DIR/deploy/hicp-ehr.service" > "$SYSTEMD_UNIT"
+  chmod 644 "$SYSTEMD_UNIT"
   systemctl daemon-reload
   systemctl restart hicp-ehr
   echo "[+] Đã khôi phục dịch vụ hicp-ehr lắng nghe trực tiếp trên cổng 80 (HTTP)."
@@ -305,20 +322,22 @@ MODE="${1:-}"
 case "$MODE" in
   --lab-https)
     require_root "$@"
+    require_installed
     move_wazuh_dashboard_to_5601
     configure_backend_proxy_mode
     generate_self_signed_tls "medicare.local"
     configure_nginx_reverse_proxy "medicare.local"
     echo "======================================================================"
     echo "[+] HOÀN TẤT BẬT HTTPS TRONG MÔI TRƯỜNG LAB!"
-    echo "    - Web Bệnh viện MediCare : https://10.20.10.50"
-    echo "    - Wazuh SIEM Dashboard   : https://10.20.10.50:8443 (hoặc https://siem.medicare.local)"
-    echo "    - Suricata IDS Probe     : http://10.20.10.50/demo/ids-probe (HTTP cổng 80)"
+    echo "    - Web Bệnh viện MediCare : https://$SERVER_IP"
+    echo "    - Wazuh SIEM Dashboard   : https://$SERVER_IP:8443 (hoặc https://siem.medicare.local)"
+    echo "    - Suricata IDS Probe     : http://$SERVER_IP/demo/ids-probe (HTTP cổng 80)"
     echo "======================================================================"
     ;;
 
   --cloudflare-domain)
     require_root "$@"
+    require_installed
     DOMAIN="${2:-}"
     CF_TOKEN="${3:-}"
     if [ -z "$DOMAIN" ]; then
@@ -334,6 +353,7 @@ case "$MODE" in
 
   --letsencrypt-domain)
     require_root "$@"
+    require_installed
     DOMAIN="${2:-}"
     EMAIL="${3:-}"
     if [ -z "$DOMAIN" ] || [ -z "$EMAIL" ]; then
@@ -351,6 +371,7 @@ case "$MODE" in
 
   --rollback-http)
     require_root "$@"
+    require_installed
     rollback_to_http
     ;;
 

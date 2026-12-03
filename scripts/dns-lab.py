@@ -2,7 +2,15 @@
 import argparse
 import os
 import socket
+import sys
 import time
+
+# Console Windows hoặc locale không phải UTF-8 sẽ lỗi khi in tiếng Việt
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--resolver", default="10.20.10.50", help="DNS server IP")

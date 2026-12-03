@@ -7,8 +7,28 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 command -v python3 >/dev/null || { echo "Cần cài đặt Python 3 trước."; exit 1; }
+command -v systemctl >/dev/null || { echo "Máy này không dùng systemd; hãy chạy trực tiếp: python3 app.py"; exit 1; }
 SOURCE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-TARGET_DIR="/home/trtan/hicp-demo"
+# Thư mục cài đặt: đặt HICP_INSTALL_DIR để chọn; máy lab cũ đã có /home/trtan/hicp-demo thì dùng tiếp; còn lại /opt/hicp-ehr
+if [ -n "${HICP_INSTALL_DIR:-}" ]; then
+  TARGET_DIR="$HICP_INSTALL_DIR"
+elif [ -d /home/trtan/hicp-demo ]; then
+  TARGET_DIR="/home/trtan/hicp-demo"
+else
+  TARGET_DIR="/opt/hicp-ehr"
+fi
+TARGET_DIR="$(realpath -m "$TARGET_DIR")"
+# Bước 2 xoá sạch TARGET_DIR trước khi chép, nên chặn các đường dẫn nguy hiểm
+case "$TARGET_DIR" in
+  /|/home|/opt|/usr|/var|/etc|/root|/tmp) echo "Thư mục cài đặt không hợp lệ: $TARGET_DIR"; exit 1 ;;
+  *[[:space:]\|]*) echo "Thư mục cài đặt không được chứa khoảng trắng: $TARGET_DIR"; exit 1 ;;
+esac
+case "$SOURCE_DIR/" in
+  "$TARGET_DIR"/?*) echo "Mã nguồn đang nằm bên trong $TARGET_DIR. Hãy giải nén ra thư mục khác rồi chạy lại."; exit 1 ;;
+esac
+case "$TARGET_DIR/" in
+  "$SOURCE_DIR"/?*) echo "HICP_INSTALL_DIR không được nằm trong thư mục mã nguồn $SOURCE_DIR."; exit 1 ;;
+esac
 DATA_DIR="/var/lib/hicp-ehr"
 
 echo "[1/6] Dừng dịch vụ hicp-ehr cũ (nếu đang chạy)..."
@@ -16,11 +36,10 @@ systemctl stop hicp-ehr 2>/dev/null || true
 systemctl disable hicp-ehr 2>/dev/null || true
 
 echo "[2/6] Dọn thư mục cài đặt cũ (dữ liệu được GIỮ LẠI, thêm --reset để xoá sạch)..."
-rm -rf /opt/hicp-demo
 if [ "${1:-}" = "--reset" ]; then
   rm -rf "$DATA_DIR"
 fi
-python3 -c "import cryptography" 2>/dev/null || apt-get install -y python3-cryptography
+python3 -c "import cryptography" 2>/dev/null || { apt-get update && apt-get install -y python3-cryptography; }
 if [ "$SOURCE_DIR" != "$TARGET_DIR" ]; then
   rm -rf "$TARGET_DIR"
   mkdir -p "$TARGET_DIR"
@@ -49,14 +68,17 @@ if [ ! -f /etc/hicp-ehr/app.env ]; then
 #HICP_SMTP_PASSWORD=xxxx xxxx xxxx xxxx
 ' > /etc/hicp-ehr/app.env
 fi
-chown root:hicp-ehr /etc/hicp-ehr/phi.key
-chmod 640 /etc/hicp-ehr/phi.key
+# Chỉ dịch vụ đọc được khoá (Wazuh nằm trong nhóm hicp-ehr nên không cấp quyền theo nhóm)
+chown hicp-ehr:hicp-ehr /etc/hicp-ehr/phi.key
+chmod 400 /etc/hicp-ehr/phi.key
 chmod 600 /etc/hicp-ehr/app.env
 
-chown -R trtan:hicp-ehr "$TARGET_DIR" 2>/dev/null || chown -R root:hicp-ehr "$TARGET_DIR"
+case "$TARGET_DIR" in
+  /home/trtan/*) chown -R trtan:hicp-ehr "$TARGET_DIR" 2>/dev/null || chown -R root:hicp-ehr "$TARGET_DIR"; chmod 755 /home/trtan ;;
+  *) chown -R root:hicp-ehr "$TARGET_DIR" ;;
+esac
 chmod -R 750 "$TARGET_DIR"
 chmod +x "$TARGET_DIR/app.py" "$TARGET_DIR"/scripts/* "$TARGET_DIR"/deploy/*.sh
-[ -d /home/trtan ] && chmod 755 /home/trtan
 
 chown -R hicp-ehr:hicp-ehr "$DATA_DIR"
 chmod 750 "$DATA_DIR"
@@ -69,6 +91,9 @@ if id wazuh >/dev/null 2>&1; then
   usermod -aG hicp-ehr wazuh 2>/dev/null || true
   setfacl -m u:wazuh:r "$DATA_DIR/audit.jsonl" 2>/dev/null || true
   if [ -d /var/ossec/etc/rules ]; then
+    if [ -f /var/ossec/etc/rules/local_rules.xml ] && ! cmp -s "$TARGET_DIR/deploy/wazuh-lab-rules.xml" /var/ossec/etc/rules/local_rules.xml; then
+      cp -a /var/ossec/etc/rules/local_rules.xml "/var/ossec/etc/rules/local_rules.xml.bak-hicp-$(date +%Y%m%d%H%M%S)"
+    fi
     cp "$TARGET_DIR/deploy/wazuh-lab-rules.xml" /var/ossec/etc/rules/local_rules.xml
     chown root:wazuh /var/ossec/etc/rules/local_rules.xml
     chmod 640 /var/ossec/etc/rules/local_rules.xml
@@ -91,13 +116,16 @@ PYEOF
 fi
 
 echo "[6/6] Kích hoạt dịch vụ Systemd hicp-ehr trên cổng 80..."
-install -m 644 "$TARGET_DIR/deploy/hicp-ehr.service" /etc/systemd/system/hicp-ehr.service
+sed "s|/opt/hicp-ehr|$TARGET_DIR|g" "$TARGET_DIR/deploy/hicp-ehr.service" > /etc/systemd/system/hicp-ehr.service
+chmod 644 /etc/systemd/system/hicp-ehr.service
 systemctl daemon-reload
-systemctl enable --now hicp-ehr
+systemctl enable hicp-ehr
+systemctl restart hicp-ehr
 systemctl --no-pager status hicp-ehr
 
 echo "======================================================================"
 echo "[+] CÀI ĐẶT THÀNH CÔNG MEDICARE EHR v2.2!"
+echo "    - Thư mục cài đặt: $TARGET_DIR"
 echo "    - Kiểm tra nhanh: wget -qO- http://127.0.0.1/health"
 echo "    - Tài khoản mặc định:"
 echo "      * admin   / Admin@Hicp2026!   (Quản trị hạ tầng & SIEM - Cấm xem PHI)"

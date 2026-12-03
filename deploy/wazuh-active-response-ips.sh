@@ -22,7 +22,8 @@ if [ -n "$MAC_ADDR" ] && [[ "$MAC_ADDR" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ 
   fi
 fi
 
-if [ -z "$SRC_IP" ] || [ "$SRC_IP" = "127.0.0.1" ] || [ "$SRC_IP" = "10.20.10.50" ]; then
+# Không bao giờ tự chặn địa chỉ của chính máy chủ
+if [ -z "$SRC_IP" ] || [ "$SRC_IP" = "127.0.0.1" ] || hostname -I 2>/dev/null | tr ' ' '\n' | grep -qxF "$SRC_IP"; then
   exit 0
 fi
 

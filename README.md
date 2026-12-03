@@ -8,7 +8,7 @@
 ## 1. Cấu trúc thư mục
 
 ```text
-hicp-demo/
+<thư mục dự án>/          # tên thư mục tuỳ ý (source_code khi giải nén, medicare-hicp-demo khi git clone)
 ├── app.py                 # Backend (HTTP server, Auth, RBAC, IDS/IPS theo MAC, OTP, Audit, Lịch hẹn, IoMT, DLP)
 ├── static/                # Giao diện: index.html, app.js, style.css
 ├── data_vault/users.json  # Tài khoản mẫu; 36 bệnh án giả lập DEMO-001..036 nằm trong app.py
@@ -20,11 +20,12 @@ hicp-demo/
 │   ├── deploy-domain-https.sh   # Bật HTTPS lab / Cloudflare Tunnel / Let's Encrypt
 │   ├── dns-lab.py               # Giả lập DNS Tunneling (60 truy vấn *.hicp-demo.invalid)
 │   └── backup-ehr.sh            # Sao lưu SQLite mã hóa AES-256
-├── deploy/                # Cấu hình hạ tầng: systemd, nginx, Suricata, Wazuh, schema Postgres/MySQL
-└── graphify-out/          # Đồ thị tri thức sinh tự động (không thuộc ứng dụng)
+└── deploy/                # Cấu hình hạ tầng: systemd, nginx, Suricata, Wazuh, schema Postgres/MySQL
 ```
 
 ## 2. Chạy nhanh
+
+Lấy mã nguồn bằng `git clone` hoặc giải nén `source_code.zip` (`unzip source_code.zip && cd source_code`), rồi chạy mọi lệnh dưới đây từ thư mục đó. Dùng `python3` trên Linux, `python` trên Windows.
 
 Yêu cầu: Python 3.8+ và `cryptography` (Ubuntu: `sudo apt install python3-cryptography`; máy khác: `pip install cryptography`). Đã thử trên 3.13 với bản này.
 
@@ -38,8 +39,12 @@ python3 scripts/test-app.py        # kết quả mong đợi: dòng "PASS: ..."
 
 # Cài lên Ubuntu Server (VMware) — chạy cổng 80 qua systemd
 sudo bash scripts/install-ubuntu.sh          # giữ dữ liệu cũ; thêm --reset để xoá sạch
+# Chọn nơi cài khác: sudo HICP_INSTALL_DIR=/opt/ten-khac bash scripts/install-ubuntu.sh
 wget -qO- http://127.0.0.1/health  # {"status": "ok", ...}
+sudo bash scripts/backup-ehr.sh    # sao lưu CSDL mã hoá vào /var/backups/hicp-ehr-vault
 ```
+
+`install-ubuntu.sh` chép mã vào `/opt/hicp-ehr` (máy lab cũ đã có `/home/trtan/hicp-demo` thì cài tiếp vào đó) và **xoá sạch thư mục đích trước khi chép**, nên không trỏ `HICP_INSTALL_DIR` vào thư mục đang chứa dữ liệu khác. Đường dẫn không được có khoảng trắng và người dùng `hicp-ehr` phải đọc được (tránh đặt trong thư mục home riêng tư).
 
 ### Biến môi trường
 
@@ -63,6 +68,8 @@ wget -qO- http://127.0.0.1/health  # {"status": "ok", ...}
 | `HICP_SAVE_COOLDOWN_SECONDS` | `60` | Cooldown giữa hai lần lưu bệnh án |
 | `HICP_REVISION_RETENTION_DAYS`, `HICP_REVISION_MIN_KEEP_COUNT` | `15`, `2` | Lưu lịch sử sửa 15 ngày, quá hạn giữ 2 bản gần nhất |
 | `HICP_APPOINTMENT_LEAD_MINUTES` | `30` | Đặt lịch trước tối thiểu |
+| `HICP_INSTALL_DIR` | `/opt/hicp-ehr` | Thư mục cài đặt (dùng cho `install-ubuntu.sh`, `deploy-domain-https.sh`) |
+| `HICP_SERVER_IP` | IP đầu tiên của máy | IP ghi vào chứng chỉ và Nginx khi bật HTTPS |
 
 ## 3. Tài khoản mặc định (RBAC 4 vai trò)
 
@@ -227,6 +234,7 @@ HQ (tab IPsec): Pass TCP `10.30.10.0/24 → 10.20.10.50:80,443`; Pass UDP 53 t�
 ## 8. HTTPS và tên miền thật
 
 ```bash
+# Cần chạy install-ubuntu.sh trước. Máy nhiều card mạng: sudo HICP_SERVER_IP=<ip> bash ...
 sudo bash scripts/deploy-domain-https.sh --lab-https                       # HTTPS nội bộ (cert tự ký, nginx reverse proxy)
 sudo bash scripts/deploy-domain-https.sh --cloudflare-domain <ten-mien> [TUNNEL_TOKEN]   # Cloudflare Tunnel
 ```
@@ -240,7 +248,7 @@ Khi đứng sau proxy, đặt `TRUST_LOCAL_PROXY=1`. nginx truyền `X-Client-MA
 - Mật khẩu mặc định, `HICP_IOMT_KEY`, `HICP_MFA_SECRET` nằm cứng trong mã: cần bắt buộc đặt lại khi triển khai thật.
 
 **Triển khai VMware**
-- `install-ubuntu.sh`, `hicp-ehr.service`, `deploy-domain-https.sh` gắn cứng user `trtan`, đường dẫn `/home/trtan/hicp-demo` và IP `10.20.10.50`: cần tham số hoá.
+- Luật Suricata, `deploy/nginx-*.conf` (bản mẫu) và dữ liệu hiển thị trong app vẫn ghi cứng dải mạng lab `10.x`: sang mạng khác phải sửa theo.
 - Lịch sử chỉnh sửa cho Admin xem được nội dung chẩn đoán cũ/mới, trái với quy định Admin không được xem bệnh án: cần che giá trị lâm sàng.
 - Server chạy múi giờ UTC nên nhận lịch khám đã qua giờ: đặt `timedatectl set-timezone Asia/Ho_Chi_Minh`.
 
