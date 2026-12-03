@@ -240,19 +240,3 @@ sudo bash scripts/deploy-domain-https.sh --cloudflare-domain <ten-mien> [TUNNEL_
 ```
 
 Khi đứng sau proxy, đặt `TRUST_LOCAL_PROXY=1`. nginx truyền `X-Client-MAC`, `X-Forwarded-For` tới app (xem `deploy/nginx-https.conf`).
-
-## 9. Vấn đề đã biết và hướng cải tiến (kết quả kiểm tra 18/11/2026)
-
-**Bảo mật**
-- **IPS theo MAC có thể bị qua mặt**: MAC lấy từ header `X-Client-MAC` do client tự gửi. Thử 10 lần đăng nhập sai với 10 MAC giả, không lần nào bị khóa. Cần chỉ tin header này khi đến từ proxy/gateway đáng tin, và luôn khóa song song theo IP.
-- Mật khẩu mặc định, `HICP_IOMT_KEY`, `HICP_MFA_SECRET` nằm cứng trong mã: cần bắt buộc đặt lại khi triển khai thật.
-
-**Triển khai VMware**
-- Luật Suricata, `deploy/nginx-*.conf` (bản mẫu) và dữ liệu hiển thị trong app vẫn ghi cứng dải mạng lab `10.x`: sang mạng khác phải sửa theo.
-- Lịch sử chỉnh sửa cho Admin xem được nội dung chẩn đoán cũ/mới, trái với quy định Admin không được xem bệnh án: cần che giá trị lâm sàng.
-- Server chạy múi giờ UTC nên nhận lịch khám đã qua giờ: đặt `timedatectl set-timezone Asia/Ho_Chi_Minh`.
-
-**Chạy trên cloud**
-- Phiên đăng nhập, bộ đếm IDS/IPS, OTP, danh sách MAC bị khóa nằm trong RAM: không chạy được nhiều instance, mất khi khởi động lại. Cần Redis hoặc DB dùng chung.
-- SQLite và `audit.jsonl` trên đĩa cục bộ: cần Postgres (đã có `deploy/schema_postgres_mysql.sql`) và đẩy audit ra stdout.
-- Chưa có Dockerfile; chạy cổng 80 cần quyền đặc biệt (container nên dùng 8080); `/health` đã sẵn sàng làm healthcheck, TLS để load balancer đảm nhận.
