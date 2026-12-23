@@ -107,13 +107,10 @@ CREATE TABLE IF NOT EXISTS appointments (
 CREATE INDEX IF NOT EXISTS idx_appointments_user_date ON appointments(user_id, appointment_date);
 CREATE INDEX IF NOT EXISTS idx_appointments_doctor_date ON appointments(doctor_username, appointment_date);
 
--- 6. Bảng Danh sách đen IPS Khóa Thiết bị theo Địa chỉ MAC (mac_blacklist)
--- Dùng cho cơ chế IPS chống Brute-Force & DDoS:
---   + Không khóa tài khoản người dùng (để bác sĩ/bệnh nhân vẫn đăng nhập được trên thiết bị hợp lệ khác).
---   + Khóa thiết bị theo Địa chỉ MAC trong 5 phút (300s) khi nhập sai quá 5 lần trong 10 phút.
---   + Tăng gấp đôi thời gian khóa (lũy tiến: 5p -> 10p -> 20p...) nếu tái phạm trong vòng 10 phút kế tiếp.
-CREATE TABLE IF NOT EXISTS mac_blacklist (
-    mac_address VARCHAR(32) PRIMARY KEY,
+-- 6. Bảng Lệnh khoá đăng nhập IPS (login_blocks)
+-- Không khoá tài khoản. block_key là 'IP|tài khoản' (5 lần sai) hoặc 'IP' (20 lần sai), khoá 300s, tái phạm nhân đôi.
+CREATE TABLE IF NOT EXISTS login_blocks (
+    block_key VARCHAR(128) PRIMARY KEY,
     last_ip VARCHAR(45) NOT NULL DEFAULT '',
     last_username VARCHAR(64) NOT NULL DEFAULT '',
     strike_count INTEGER NOT NULL DEFAULT 1,

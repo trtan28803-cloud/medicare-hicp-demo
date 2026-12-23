@@ -48,6 +48,8 @@ AUDIT_JSONL_PATH = DATA_DIR / "audit.jsonl"
 HOST = os.environ.get("HICP_HOST", os.environ.get("HOST", "0.0.0.0"))
 PORT = int(os.environ.get("HICP_PORT", os.environ.get("PORT", "80")))
 TRUST_LOCAL_PROXY = os.environ.get("TRUST_LOCAL_PROXY", "0") == "1"
+# Chỉ bật khi đứng sau Cloudflare Tunnel, nếu không client tự đặt được header này
+TRUST_CF_IP = os.environ.get("HICP_TRUST_CF_IP", "0") == "1"
 TLS_ENABLED = os.environ.get("HICP_TLS_ENABLED", "0") == "1"
 TLS_CERT_PATH = os.environ.get("HICP_TLS_CERT", "").strip()
 TLS_KEY_PATH = os.environ.get("HICP_TLS_KEY", "").strip()
@@ -58,11 +60,12 @@ MFA_SHARED_SECRET = os.environ.get("HICP_MFA_SECRET", "JBSWY3DPEHPK3PXP")
 IOMT_DEVICE_KEY = os.environ.get("HICP_IOMT_KEY", "HICP-ICU-MON-2026-KEY")
 
 SESSION_TIMEOUT_SECONDS = int(os.environ.get("HICP_SESSION_TIMEOUT", "900"))
-# Tham số IDS / IPS Chống Brute-Force & DDoS theo Địa chỉ MAC Thiết bị (v2.2)
+# Tham số IDS / IPS chống dò mật khẩu: khoá theo (IP + tài khoản) và theo IP, chỉ dùng thông tin máy chủ tự thấy
 IDS_WARN_WINDOW_SECONDS = int(os.environ.get("HICP_IDS_WARN_WINDOW", "300"))          # 5 phút (300s)
 IDS_WARN_THRESHOLD = int(os.environ.get("HICP_IDS_WARN_THRESHOLD", "2"))              # Từ 2 lần đăng nhập sai trong 5 phút -> Cảnh báo IDS
 IPS_FAIL_WINDOW_SECONDS = int(os.environ.get("HICP_IPS_FAIL_WINDOW", "600"))          # 10 phút (600s)
-IPS_FAIL_THRESHOLD = int(os.environ.get("HICP_IPS_FAIL_THRESHOLD", "5"))              # Đủ 5 lần đăng nhập sai trong 10 phút -> Khóa MAC IPS
+IPS_FAIL_THRESHOLD = int(os.environ.get("HICP_IPS_FAIL_THRESHOLD", "5"))              # 5 lần sai cùng IP + tài khoản trong 10 phút -> khoá cặp đó
+IPS_IP_THRESHOLD = int(os.environ.get("HICP_IPS_IP_THRESHOLD", "20"))                 # 20 lần sai từ 1 IP (mọi tài khoản) -> khoá cả IP
 IPS_BASE_BLOCK_SECONDS = int(os.environ.get("HICP_IPS_BASE_BLOCK", "300"))            # Khóa cơ bản 5 phút (300s)
 IPS_RECIDIVISM_WINDOW_SECONDS = int(os.environ.get("HICP_IPS_RECIDIVISM_WINDOW", "600"))  # Tái phạm trong 10 phút kế -> Tăng gấp đôi thời gian khóa
 EXPORT_WINDOW_SECONDS = 300
@@ -77,9 +80,10 @@ PHI_PREFIX = "enc:v1:"
 PHI_CIPHER = None  # khởi tạo trong init_storage()
 # Bảng -> (các cột được mã hoá, các cột định danh gắn vào AAD để bản mã không thể bị tráo sang hồ sơ khác)
 PHI_COLUMNS = {
-    "medical_records": (("diagnosis", "treatment_plan", "care_note"), ("id",)),
+    "users": (("full_name", "birth_year", "phone", "address", "email"), ("username",)),
+    "medical_records": (("full_name", "birth_year", "phone", "address", "diagnosis", "treatment_plan", "care_note"), ("id",)),
     "record_revisions": (("old_values_json", "new_values_json", "diff_summary"), ("record_id",)),
-    "appointments": (("reason",), ("user_id", "appointment_date")),
+    "appointments": (("patient_name", "reason"), ("user_id", "appointment_date")),
 }
 
 # Gửi email (Gmail: dùng "Mật khẩu ứng dụng", không dùng mật khẩu đăng nhập)
@@ -114,8 +118,8 @@ CLINICAL_PHI_FIELDS = ("diagnosis", "treatment_plan", "care_note", "note")
 LOCK = threading.RLock()
 SESSIONS: dict[str, dict] = {}
 FAILURES: dict[str, list[float]] = {}
-MAC_AUTH_TRACKER: dict[str, list[tuple[float, str, str]]] = {}
-MAC_BLACKLIST: dict[str, dict] = {}
+AUTH_FAILS: dict[str, list[float]] = {}
+LOGIN_BLOCKS: dict[str, dict] = {}
 EXPORT_TRACKER: dict[str, list[float]] = {}
 USER_SAVE_TRACKER: dict[str, float] = {}
 RESET_OTPS: dict[str, dict] = {}
@@ -224,20 +228,31 @@ def phi_aad(table: str, column: str, row) -> bytes:
     return ":".join([table, column] + [str(row[k]) for k in keys]).encode("utf-8")
 
 
-def encrypt_phi(table: str, column: str, row, value: str) -> str:
+def encrypt_phi(table: str, column: str, row, value) -> str:
+    text = "" if value is None else str(value)
+    if not text:
+        return ""  # giữ ô trống là trống để điều kiện kiểu email != '' vẫn đúng
     nonce = secrets.token_bytes(12)
-    sealed = PHI_CIPHER.encrypt(nonce, (value or "").encode("utf-8"), phi_aad(table, column, row))
+    sealed = PHI_CIPHER.encrypt(nonce, text.encode("utf-8"), phi_aad(table, column, row))
     return PHI_PREFIX + base64.b64encode(nonce + sealed).decode("ascii")
 
 
+def encrypt_fields(table: str, row, values: dict) -> dict:
+    """Mã hoá các cột nhạy cảm có trong values, giữ nguyên các cột khác."""
+    columns = PHI_COLUMNS[table][0]
+    return {k: encrypt_phi(table, k, row, v) if k in columns else v for k, v in values.items()}
+
+
 def decrypt_row(table: str, row) -> dict:
-    """Trả về bản sao của dòng CSDL với các cột PHI đã giải mã. Sai khoá hoặc bản mã bị sửa sẽ ném InvalidTag."""
+    """Trả về bản sao của dòng CSDL với các cột nhạy cảm đã giải mã. Sai khoá hoặc bản mã bị sửa sẽ ném InvalidTag."""
     item = dict(row)
     for column in PHI_COLUMNS[table][0]:
         value = item.get(column)
         if isinstance(value, str) and value.startswith(PHI_PREFIX):
             blob = base64.b64decode(value[len(PHI_PREFIX):])
             item[column] = PHI_CIPHER.decrypt(blob[:12], blob[12:], phi_aad(table, column, item)).decode("utf-8")
+            if column == "birth_year":
+                item[column] = int(item[column])
     return item
 
 
@@ -269,7 +284,7 @@ def init_phi_encryption(conn: sqlite3.Connection) -> None:
                 decrypt_row(table, row)
             except Exception:
                 sys.exit(f"Không giải mã được dữ liệu bảng {table}: sai khoá hoặc dữ liệu đã bị thay đổi.")
-            todo = [c for c in columns if not str(row[c]).startswith(PHI_PREFIX)]
+            todo = [c for c in columns if row[c] not in (None, "") and not str(row[c]).startswith(PHI_PREFIX)]
             if todo:
                 conn.execute(
                     f"UPDATE {table} SET {', '.join(c + ' = ?' for c in todo)} WHERE id = ?",
@@ -314,12 +329,15 @@ def mask_email(addr: str) -> str:
 def email_appointment_status(appt: dict, status: str, doctor_name: str) -> None:
     """Báo cho bệnh nhân khi lịch được xác nhận hoặc huỷ. Không đưa lý do khám vào thư."""
     with sqlite3.connect(DB_PATH, timeout=10) as conn:
-        row = conn.execute("SELECT email FROM users WHERE id = ? AND role = 'patient' AND is_active = 1", (appt["user_id"],)).fetchone()
-    if not row or not row[0] or not mail_enabled():
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT username, email FROM users WHERE id = ? AND role = 'patient' AND is_active = 1", (appt["user_id"],)).fetchone()
+    email = decrypt_row("users", row)["email"] if row else ""
+    if not email or not mail_enabled():
         return
+    appt = decrypt_row("appointments", appt)
     label = "ĐÃ ĐƯỢC XÁC NHẬN" if status == "confirmed" else "ĐÃ BỊ HUỶ"
     sent = send_email(
-        row[0],
+        email,
         f"MediCare: Lịch khám ngày {appt['appointment_date']} {label.lower()}",
         f"Xin chào {appt['patient_name']},\n\nLịch khám của bạn {label}.\n"
         f"Thời gian: {appt['appointment_time']} ngày {appt['appointment_date']}\n"
@@ -424,11 +442,12 @@ def init_storage() -> None:
             """
         )
 
-        # 4B. Bảng mac_blacklist (Danh sách đen IPS khóa thiết bị theo Địa chỉ MAC chống Brute-Force/DDoS)
+        # 4B. Bảng login_blocks (các lệnh khoá IPS đang hiệu lực hoặc còn theo dõi tái phạm)
+        conn.execute("DROP TABLE IF EXISTS mac_blacklist")
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS mac_blacklist (
-                mac_address TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS login_blocks (
+                block_key TEXT PRIMARY KEY,
                 last_ip TEXT NOT NULL DEFAULT '',
                 last_username TEXT NOT NULL DEFAULT '',
                 strike_count INTEGER NOT NULL DEFAULT 1,
@@ -487,7 +506,7 @@ def init_storage() -> None:
             try:
                 loaded_users = json.loads(USERS_PATH.read_text(encoding="utf-8"))
             except Exception:
-                loaded_users = {}
+                print(f"Bỏ qua {USERS_PATH}: không đọc được", file=sys.stderr)
 
         for uname, udata in loaded_users.items():
             role = udata.get("role", "patient")
@@ -601,189 +620,109 @@ def init_storage() -> None:
         conn.commit()
         init_phi_encryption(conn)
         conn.row_factory = sqlite3.Row
-        for mb in conn.execute("SELECT * FROM mac_blacklist").fetchall():
-            MAC_BLACKLIST[mb["mac_address"]] = dict(mb)
-    sync_users_json()
+        for blk in conn.execute("SELECT * FROM login_blocks").fetchall():
+            LOGIN_BLOCKS[blk["block_key"]] = dict(blk)
+    # users.json chỉ dùng để nạp tài khoản lần đầu; xoá để không còn họ tên, SĐT và mã băm mật khẩu dạng rõ
+    if loaded_users:
+        USERS_PATH.unlink(missing_ok=True)
 
 
-def sync_users_json() -> None:
-    with sqlite3.connect(DB_PATH, timeout=10) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT * FROM users WHERE is_active = 1").fetchall()
-    export_map = {}
-    for r in rows:
-        export_map[r["username"]] = {
-            "id": r["id"],
-            "role": r["role"],
-            "salt": r["password_salt"],
-            "hash": r["password_hash"],
-            "full_name": r["full_name"],
-            "department": r["department"],
-            "phone": r["phone"],
-            "linked_patient_id": r["linked_patient_id"],
-        }
-    USERS_PATH.write_text(json.dumps(export_map, indent=2, ensure_ascii=False), encoding="utf-8")
+def device_mac(ip: str) -> str:
+    """MAC chỉ để ghi log, lấy từ bảng ARP của máy chủ (client cùng mạng L2). Qua router/VPN thì để trống."""
     try:
-        os.chmod(USERS_PATH, 0o640)
+        for line in Path("/proc/net/arp").read_text(encoding="utf-8").splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 4 and parts[0] == ip and parts[3] != "00:00:00:00:00:00":
+                return parts[3].upper()
     except OSError:
         pass
+    return ""
 
 
-def resolve_client_mac(ip: str, header_mac: str = "") -> str:
-    """Xác định địa chỉ MAC của thiết bị truy cập theo 3 tầng (O(1) non-blocking):
-    1. Header X-Client-MAC / X-Device-MAC do Agent/Gateway hoặc Client gửi kèm.
-    2. Bảng ARP của nhân Linux (/proc/net/arp) khi truy cập trực tiếp trong mạng LAN/VLAN.
-    3. Sinh định danh MAC tất định (Deterministic Device MAC) từ IP nguồn nếu đi qua định tuyến L3 VPN.
-    """
-    cand = (header_mac or "").strip().upper().replace("-", ":")
-    if re.match(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$", cand):
-        return cand
-    try:
-        arp_path = Path("/proc/net/arp")
-        if arp_path.is_file():
-            for line in arp_path.read_text(encoding="utf-8").splitlines()[1:]:
-                parts = line.split()
-                if len(parts) >= 4 and parts[0] == ip and parts[3] != "00:00:00:00:00:00":
-                    mac = parts[3].upper()
-                    if re.match(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$", mac):
-                        return mac
-    except Exception:
-        pass
-    digest = hashlib.sha256(f"medicare-l2-mac:{ip}".encode("utf-8")).digest()
-    return f"02:{digest[0]:02X}:{digest[1]:02X}:{digest[2]:02X}:{digest[3]:02X}:{digest[4]:02X}"
+def block_keys(ip: str, username: str) -> tuple[tuple[str, int], tuple[str, int]]:
+    """(khoá, ngưỡng): một cho cặp IP + tài khoản, một cho cả IP."""
+    return (f"{ip}|{username.lower()[:64]}", IPS_FAIL_THRESHOLD), (ip, IPS_IP_THRESHOLD)
 
 
-def check_mac_ips_block(mac: str, now: float | None = None) -> tuple[bool, int, dict | None]:
-    """Kiểm tra thiết bị có địa chỉ MAC đang bị khóa tạm thời trong danh sách đen IPS hay không."""
+def check_login_block(ip: str, username: str, now: float | None = None) -> tuple[bool, int, dict | None]:
     if now is None:
         now = time.time()
     with LOCK:
-        entry = MAC_BLACKLIST.get(mac)
-        if not entry:
-            return False, 0, None
-        blocked_until = float(entry.get("blocked_until_epoch") or 0.0)
-        if now < blocked_until:
-            rem = int(blocked_until - now) + 1
-            return True, rem, dict(entry)
-        return False, 0, dict(entry)
+        for key, _ in block_keys(ip, username):
+            entry = LOGIN_BLOCKS.get(key)
+            if entry and now < float(entry["blocked_until_epoch"]):
+                return True, int(float(entry["blocked_until_epoch"]) - now) + 1, dict(entry)
+    return False, 0, None
 
 
-def record_mac_auth_failure(mac: str, ip: str, username: str, role: str = "none", user_id: int | None = None, now: float | None = None) -> dict:
-    """Ghi nhận lần đăng nhập sai mật khẩu theo Địa chỉ MAC và thực thi IDS / IPS:
-    - IDS: Khi đăng nhập sai từ 2 lần trở lên (>= 2 lần) trong vòng 5 phút (300s) -> Phát cảnh báo IDS (ids_bruteforce_warning)
-           trên Wazuh SIEM và hiển thị thông báo nhắc nhở người dùng ("Nhập sai mật khẩu 5 lần thiết bị sẽ bị tạm khoá đăng nhập").
-    - IPS: Khi đăng nhập sai đủ 5 lần (>= 5 lần) trong vòng 10 phút (600s) -> Khóa tạm thời thiết bị theo MAC (KHÔNG khóa tài khoản):
-      + Lần vi phạm đầu: Khóa 5 phút (300s) và đưa vào danh sách đen (mac_blacklist).
-      + Nếu tái phạm tương tự trong vòng 10 phút (600s) kế tiếp kể từ lúc hết hạn khóa trước:
-        Tăng gấp đôi thời gian khóa (Lũy tiến: 5 phút -> 10 phút -> 20 phút...).
-      + Giao diện người dùng chỉ hiển thị thời gian khóa thiết bị, ẩn toàn bộ thông tin địa chỉ MAC (chỉ lưu MAC tại Wazuh SIEM).
+def record_auth_failure(ip: str, username: str, role: str = "none", user_id: int | None = None, now: float | None = None) -> dict:
+    """Ghi nhận một lần xác thực sai và thực thi IDS / IPS (không bao giờ khoá tài khoản):
+    - IDS: cùng IP + tài khoản sai từ 2 lần trong 5 phút -> cảnh báo ids_bruteforce_warning.
+    - IPS: cùng IP + tài khoản sai 5 lần trong 10 phút -> khoá cặp đó (ips_temp_blocked).
+      Một IP sai 20 lần trên mọi tài khoản -> khoá cả IP (ips_ip_blocked, Wazuh chặn ở tường lửa).
+    Tái phạm trong 10 phút sau khi hết khoá thì thời gian khoá tăng gấp đôi.
     """
     if now is None:
         now = time.time()
+    username = username or "anonymous"
+    blocks = []
+    count_5m = 0
     with LOCK:
-        history = [item for item in MAC_AUTH_TRACKER.get(mac, []) if now - item[0] <= IPS_FAIL_WINDOW_SECONDS]
-        history.append((now, username, ip))
-        MAC_AUTH_TRACKER[mac] = history
+        for index, (key, threshold) in enumerate(block_keys(ip, username)):
+            history = [t for t in AUTH_FAILS.get(key, []) if now - t <= IPS_FAIL_WINDOW_SECONDS]
+            history.append(now)
+            AUTH_FAILS[key] = history
+            if index == 0:
+                count_5m = sum(1 for t in history if now - t <= IDS_WARN_WINDOW_SECONDS)
+            if len(history) < threshold:
+                continue
 
-        fails_5m = [item for item in history if now - item[0] <= IDS_WARN_WINDOW_SECONDS]
-        fails_10m = history
-        count_5m = len(fails_5m)
-        count_10m = len(fails_10m)
-
-        ids_warn_triggered = count_5m >= IDS_WARN_THRESHOLD
-        ips_block_triggered = count_10m >= IPS_FAIL_THRESHOLD
-
-        block_duration = 0
-        strike_count = 0
-        blocked_until = 0.0
-
-        if ips_block_triggered:
-            prev = MAC_BLACKLIST.get(mac)
-            prev_unlocked = float(prev["last_unlocked_epoch"]) if prev else 0.0
-            prev_strikes = int(prev["strike_count"]) if prev else 0
-
-            # Kiểm tra tái phạm trong vòng 10 phút (600s) kế tiếp sau khi hết khóa
-            if prev and prev_strikes >= 1 and (now - prev_unlocked) <= IPS_RECIDIVISM_WINDOW_SECONDS:
-                strike_count = prev_strikes + 1
-            else:
-                strike_count = 1
-
-            block_duration = IPS_BASE_BLOCK_SECONDS * (2 ** (strike_count - 1))
-            blocked_until = now + block_duration
-            now_iso = utc_now_iso(now)
-            reason_str = (
-                f"Nhập sai mật khẩu {count_10m} lần trong 10 phút từ thiết bị MAC {mac} "
-                f"(Tài khoản thử cuối: {username}, Lần phạt #{strike_count}, Khóa {block_duration}s)"
-            )
-            entry_data = {
-                "mac_address": mac,
+            prev = LOGIN_BLOCKS.get(key)
+            repeat = prev and now - float(prev["last_unlocked_epoch"]) <= IPS_RECIDIVISM_WINDOW_SECONDS
+            strike = int(prev["strike_count"]) + 1 if repeat else 1
+            duration = IPS_BASE_BLOCK_SECONDS * (2 ** (strike - 1))
+            scope = "ip" if index else "account"
+            entry = {
+                "block_key": key,
                 "last_ip": ip,
                 "last_username": username,
-                "strike_count": strike_count,
-                "fail_count": count_10m,
-                "blocked_until_epoch": blocked_until,
-                "last_unlocked_epoch": blocked_until,
-                "reason": reason_str,
-                "updated_at": now_iso,
+                "strike_count": strike,
+                "fail_count": len(history),
+                "blocked_until_epoch": now + duration,
+                "last_unlocked_epoch": now + duration,
+                "reason": f"Sai {len(history)} lần trong 10 phút (phạm vi {scope}), lần phạt #{strike}, khoá {duration}s",
+                "updated_at": utc_now_iso(now),
             }
-            MAC_BLACKLIST[mac] = entry_data
-            # Reset bộ đếm cửa sổ hiện tại sau khi đã áp dụng lệnh khóa để chu kỳ tái phạm sau đếm lại từ đầu
-            MAC_AUTH_TRACKER[mac] = []
-
+            LOGIN_BLOCKS[key] = entry
+            AUTH_FAILS[key] = []
+            blocks.append((scope, duration, strike, len(history)))
             with sqlite3.connect(DB_PATH, timeout=10) as conn:
                 conn.execute(
-                    """
-                    INSERT INTO mac_blacklist
-                    (mac_address, last_ip, last_username, strike_count, fail_count, blocked_until_epoch, last_unlocked_epoch, reason, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(mac_address) DO UPDATE SET
-                        last_ip = excluded.last_ip,
-                        last_username = excluded.last_username,
-                        strike_count = excluded.strike_count,
-                        fail_count = excluded.fail_count,
-                        blocked_until_epoch = excluded.blocked_until_epoch,
-                        last_unlocked_epoch = excluded.last_unlocked_epoch,
-                        reason = excluded.reason,
-                        updated_at = excluded.updated_at
-                    """,
-                    (mac, ip, username, strike_count, count_10m, blocked_until, blocked_until, reason_str, now_iso),
+                    f"INSERT OR REPLACE INTO login_blocks ({', '.join(entry)}) VALUES ({', '.join('?' * len(entry))})",
+                    list(entry.values()),
                 )
-                conn.commit()
 
-    if ips_block_triggered:
+    ids_warning = count_5m >= IDS_WARN_THRESHOLD
+    for scope, duration, strike, fails in blocks:
         write_audit(
-            username or "anonymous",
-            role,
-            ip,
-            "ips_mac_temp_blocked",
-            f"MAC:{mac}",
+            username, role, ip,
+            "ips_ip_blocked" if scope == "ip" else "ips_temp_blocked",
+            f"IP:{ip}",
             HTTPStatus.TOO_MANY_REQUESTS,
             user_id=user_id,
-            detail=f"IPS Blocked MAC {mac} for {block_duration}s (strike #{strike_count}, {count_10m} fails in 10m; account {username} NOT locked)",
-            mac_address=mac,
+            detail=f"IPS blocked {scope} for {duration}s (strike #{strike}, {fails} fails in 10m; account NOT locked)",
         )
-    elif ids_warn_triggered:
+    if ids_warning and not blocks:
         write_audit(
-            username or "anonymous",
-            role,
-            ip,
-            "ids_bruteforce_warning",
-            f"MAC:{mac}",
-            HTTPStatus.UNAUTHORIZED,
-            user_id=user_id,
-            detail=f"IDS Alert: {count_5m} failed password attempts in 5m from MAC {mac} (account: {username})",
-            mac_address=mac,
+            username, role, ip, "ids_bruteforce_warning", f"IP:{ip}", HTTPStatus.UNAUTHORIZED,
+            user_id=user_id, detail=f"IDS Alert: {count_5m} failed password attempts in 5m (account: {username})",
         )
-
     return {
-        "mac_address": mac,
         "count_5m": count_5m,
-        "count_10m": count_10m,
-        "ids_warning": ids_warn_triggered,
-        "ips_blocked": ips_block_triggered,
-        "block_duration": block_duration,
-        "strike_count": strike_count,
-        "blocked_until_epoch": blocked_until,
+        "ids_warning": ids_warning,
+        "ips_blocked": bool(blocks),
+        "block_duration": max((b[1] for b in blocks), default=0),
+        "strike_count": max((b[2] for b in blocks), default=0),
     }
 
 
@@ -796,7 +735,6 @@ def write_audit(
     status: int,
     user_id: int | None = None,
     detail: str = "",
-    mac_address: str = "",
 ) -> None:
     record = {
         "timestamp": utc_now_iso(),
@@ -805,7 +743,7 @@ def write_audit(
         "username": username or "anonymous",
         "role": role or "none",
         "source_ip": source_ip,
-        "mac_address": mac_address or resolve_client_mac(source_ip),
+        "mac_address": device_mac(source_ip),
         "event": event,
         "target": target,
         "status": int(status),
@@ -931,14 +869,12 @@ def compute_diff_and_log_revision(
     }
 
 
-def mask_revision_for_role(rev_row: sqlite3.Row, viewer_role: str) -> dict:
-    item = decrypt_row("record_revisions", rev_row)
-    changed_fields = json.loads(item.pop("changed_fields", "[]"))
-    old_vals = json.loads(item.pop("old_values_json", "{}"))
-    new_vals = json.loads(item.pop("new_values_json", "{}"))
-    item["changed_fields"] = changed_fields
-    item["old_values"] = old_vals
-    item["new_values"] = new_vals
+def revision_metadata(rev_row: sqlite3.Row) -> dict:
+    """Chỉ trả siêu dữ liệu: ai sửa, lúc nào, từ đâu, trường nào. Không giải mã và không trả nội dung bệnh án."""
+    item = dict(rev_row)
+    for column in PHI_COLUMNS["record_revisions"][0]:
+        item.pop(column, None)
+    item["changed_fields"] = json.loads(item["changed_fields"] or "[]")
     return item
 
 
@@ -991,12 +927,12 @@ def prune_expired_memory_state(now: float | None = None) -> None:
         expired_otps = [u for u, o in RESET_OTPS.items() if float(o.get("expires_at", 0)) < now]
         for u in expired_otps:
             RESET_OTPS.pop(u, None)
-        for mac_k in list(MAC_AUTH_TRACKER.keys()):
-            kept = [item for item in MAC_AUTH_TRACKER[mac_k] if now - item[0] <= IPS_FAIL_WINDOW_SECONDS]
+        for key in list(AUTH_FAILS):
+            kept = [t for t in AUTH_FAILS[key] if now - t <= IPS_FAIL_WINDOW_SECONDS]
             if kept:
-                MAC_AUTH_TRACKER[mac_k] = kept
+                AUTH_FAILS[key] = kept
             else:
-                MAC_AUTH_TRACKER.pop(mac_k, None)
+                AUTH_FAILS.pop(key, None)
         for ip_k in list(EXPORT_TRACKER.keys()):
             kept_ex = [t for t in EXPORT_TRACKER[ip_k] if now - t < EXPORT_WINDOW_SECONDS]
             if kept_ex:
@@ -1014,17 +950,12 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
     def client_ip(self) -> str:
         raw_ip = self.client_address[0]
         if TRUST_LOCAL_PROXY and raw_ip in ("127.0.0.1", "::1"):
-            cf_ip = self.headers.get("CF-Connecting-IP", "").strip()
-            if cf_ip:
-                return cf_ip
-            xff = self.headers.get("X-Forwarded-For", "").strip()
-            if xff:
-                first_ip = xff.split(",")[0].strip()
-                if first_ip:
-                    return first_ip
-            forwarded = self.headers.get("X-Real-IP", "").strip()
-            if forwarded:
-                return forwarded
+            # Chỉ tin header do chính nginx ghi đè; X-Forwarded-For giữ lại giá trị client tự gửi nên không dùng
+            names = ("CF-Connecting-IP", "X-Real-IP") if TRUST_CF_IP else ("X-Real-IP",)
+            for name in names:
+                value = self.headers.get(name, "").strip()
+                if value:
+                    return value
         return raw_ip
 
     def is_https_request(self) -> bool:
@@ -1038,10 +969,6 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             if '"scheme":"https"' in cf_visitor:
                 return True
         return False
-
-    def client_mac(self) -> str:
-        hdr_mac = self.headers.get("X-Client-MAC", "") or self.headers.get("X-Device-MAC", "")
-        return resolve_client_mac(self.client_ip(), hdr_mac)
 
     def send_security_headers(self) -> None:
         self.send_header(
@@ -1165,9 +1092,9 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             with sqlite3.connect(DB_PATH, timeout=10) as conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
-                    "SELECT id, username, full_name, department FROM users WHERE role = 'doctor' AND is_active = 1 ORDER BY department ASC, full_name ASC"
+                    "SELECT id, username, full_name, department FROM users WHERE role = 'doctor' AND is_active = 1"
                 ).fetchall()
-            doctors = [dict(r) for r in rows]
+            doctors = sorted((decrypt_row("users", r) for r in rows), key=lambda d: (d["department"], d["full_name"]))
             depts = list(DEPARTMENTS)
             for d in doctors:
                 if d["department"] and d["department"] not in depts:
@@ -1273,7 +1200,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                         "SELECT * FROM record_revisions ORDER BY edited_epoch DESC, id DESC LIMIT 200"
                     ).fetchall()
 
-            result = [mask_revision_for_role(r, sess["role"]) for r in rows]
+            result = [revision_metadata(r) for r in rows]
             write_audit(
                 sess["username"],
                 sess["role"],
@@ -1301,7 +1228,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             if not u:
                 self.send_json(HTTPStatus.NOT_FOUND, {"error": "Không tìm thấy hồ sơ tài khoản."})
                 return
-            self.send_json(HTTPStatus.OK, dict(u))
+            self.send_json(HTTPStatus.OK, decrypt_row("users", u))
             return
 
         # 4. API ĐẶT LỊCH KHÁM & LỊCH TRÌNH BÁC SĨ (/api/appointments)
@@ -1336,10 +1263,15 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.FORBIDDEN, {"error": "Chỉ Bác sĩ hoặc Admin được gửi thông báo."})
                 return
             with sqlite3.connect(DB_PATH, timeout=10) as conn:
-                rows = conn.execute("SELECT username, full_name, email != '' FROM users WHERE role = 'patient' AND is_active = 1 ORDER BY full_name").fetchall()
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute("SELECT username, full_name, email FROM users WHERE role = 'patient' AND is_active = 1").fetchall()
+            patients = sorted((decrypt_row("users", r) for r in rows), key=lambda p: p["full_name"])
             self.send_json(
                 HTTPStatus.OK,
-                {"mail_enabled": mail_enabled(), "patients": [{"username": u, "full_name": n, "has_email": bool(e)} for u, n, e in rows]},
+                {
+                    "mail_enabled": mail_enabled(),
+                    "patients": [{"username": p["username"], "full_name": p["full_name"], "has_email": bool(p["email"])} for p in patients],
+                },
             )
             return
 
@@ -1358,11 +1290,11 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 rows = conn.execute(
                     "SELECT id, username, role, full_name, department, birth_year, phone, address, email, linked_patient_id, is_active, created_at, updated_at FROM users ORDER BY id ASC"
                 ).fetchall()
-            self.send_json(HTTPStatus.OK, [dict(r) for r in rows])
+            self.send_json(HTTPStatus.OK, [decrypt_row("users", r) for r in rows])
             return
 
-        # 5B. API DANH SÁCH ĐEN ĐỊA CHỈ MAC (GET /api/mac-blacklist) - Chỉ Admin
-        if path == "/api/mac-blacklist":
+        # 5B. API DANH SÁCH KHOÁ ĐĂNG NHẬP (GET /api/login-blocks) - Chỉ Admin
+        if path == "/api/login-blocks":
             sess = self.current_session()
             if not sess:
                 self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "Chưa đăng nhập."})
@@ -1373,7 +1305,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             now = time.time()
             with sqlite3.connect(DB_PATH, timeout=10) as conn:
                 conn.row_factory = sqlite3.Row
-                rows = conn.execute("SELECT * FROM mac_blacklist ORDER BY updated_at DESC").fetchall()
+                rows = conn.execute("SELECT * FROM login_blocks ORDER BY updated_at DESC").fetchall()
             items = []
             for r in rows:
                 d = dict(r)
@@ -1401,7 +1333,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 audit_count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
                 appt_count = conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0]
                 security_alerts = conn.execute(
-                    "SELECT COUNT(*) FROM audit_logs WHERE status >= 400 OR event IN ('ids_probe', 'iomt_alert', 'dlp_export_blocked', 'admin_phi_access_blocked', 'record_save_cooldown_blocked')"
+                    "SELECT COUNT(*) FROM audit_logs WHERE status >= 400 OR event IN ('ids_probe', 'iomt_alert', 'dlp_export_blocked', 'admin_phi_access_blocked', 'record_save_cooldown_blocked', 'account_sensitive_change')"
                 ).fetchone()[0]
 
             self.send_json(
@@ -1550,12 +1482,10 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             username = str(data.get("username", "")).strip()
             password = str(data.get("password", ""))
             otp_code = str(data.get("otp", "")).strip()
-            mac = self.client_mac()
-
             now = time.time()
-            # Kiểm tra nhanh O(1) xem Địa chỉ MAC của thiết bị có đang trong danh sách đen IPS hay không
+            # Kiểm tra lệnh khoá IPS
             # (Thực hiện TRƯỚC khi chạy PBKDF2 200,000 vòng để chống DDoS làm nghẽn CPU)
-            is_blocked, wait_sec, blk_info = check_mac_ips_block(mac, now)
+            is_blocked, wait_sec, blk_info = check_login_block(ip, username, now)
             if is_blocked:
                 strike_no = blk_info["strike_count"] if blk_info else 1
                 write_audit(
@@ -1563,10 +1493,9 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     "none",
                     ip,
                     "login_throttled",
-                    f"MAC:{mac}",
+                    f"IP:{ip}",
                     HTTPStatus.TOO_MANY_REQUESTS,
-                    detail=f"Blocked login attempt from blacklisted MAC {mac} ({wait_sec}s remaining, strike #{strike_no})",
-                    mac_address=mac,
+                    detail=f"Blocked login attempt ({wait_sec}s remaining, strike #{strike_no})",
                 )
                 self.send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
@@ -1589,16 +1518,14 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     uinfo["role"] if uinfo else "none",
                     ip,
                     "login_failed",
-                    f"login:{mac}",
+                    "login",
                     HTTPStatus.UNAUTHORIZED,
                     user_id=uinfo["id"] if uinfo else None,
-                    detail=f"Failed password from MAC {mac}",
-                    mac_address=mac,
+                    detail="Failed password",
                 )
-                sec_res = record_mac_auth_failure(
-                    mac,
+                sec_res = record_auth_failure(
                     ip,
-                    username or "anonymous",
+                    username,
                     role=uinfo["role"] if uinfo else "none",
                     user_id=uinfo["id"] if uinfo else None,
                     now=now,
@@ -1629,8 +1556,8 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if REQUIRE_MFA and not verify_totp(otp_code):
-                write_audit(username, uinfo["role"], ip, "mfa_failed", f"login:{mac}", HTTPStatus.UNAUTHORIZED, user_id=uinfo["id"], mac_address=mac)
-                sec_mfa = record_mac_auth_failure(mac, ip, username, role=uinfo["role"], user_id=uinfo["id"], now=now)
+                write_audit(username, uinfo["role"], ip, "mfa_failed", "login", HTTPStatus.UNAUTHORIZED, user_id=uinfo["id"])
+                sec_mfa = record_auth_failure(ip, username, role=uinfo["role"], user_id=uinfo["id"], now=now)
                 if sec_mfa["ips_blocked"]:
                     self.send_json(
                         HTTPStatus.TOO_MANY_REQUESTS,
@@ -1649,7 +1576,9 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             sid = secrets.token_urlsafe(32)
             csrf = secrets.token_hex(16)
             with LOCK:
-                MAC_AUTH_TRACKER.pop(mac, None)
+                # Chỉ xoá bộ đếm của tài khoản này; bộ đếm theo IP giữ nguyên để không reset được bằng tài khoản riêng
+                AUTH_FAILS.pop(block_keys(ip, username)[0][0], None)
+                uinfo = decrypt_row("users", uinfo)
                 SESSIONS[sid] = {
                     "user_id": uinfo["id"],
                     "username": username,
@@ -1694,8 +1623,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             now = time.time()
-            mac = self.client_mac()
-            is_blk, wait_s, _ = check_mac_ips_block(mac, now)
+            is_blk, wait_s, _ = check_login_block(ip, username, now)
             if is_blk:
                 self.send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
@@ -1710,10 +1638,11 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             with sqlite3.connect(DB_PATH, timeout=10) as conn:
                 conn.row_factory = sqlite3.Row
                 uinfo = conn.execute("SELECT * FROM users WHERE username = ? AND is_active = 1", (username,)).fetchone()
+            uinfo = decrypt_row("users", uinfo) if uinfo else None
 
             # Chỉ cho phép tài khoản Bệnh nhân (patient) tự khôi phục mật khẩu qua SĐT
             if not uinfo or uinfo["role"] != "patient" or not uinfo["phone"] or uinfo["phone"].strip() != phone:
-                sec_fp = record_mac_auth_failure(mac, ip, username or "anonymous", now=now)
+                sec_fp = record_auth_failure(ip, username, now=now)
                 write_audit(
                     username or "anonymous",
                     uinfo["role"] if uinfo else "none",
@@ -1805,8 +1734,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             new_password = str(data.get("new_password", ""))
 
             now = time.time()
-            mac = self.client_mac()
-            is_blk, wait_s, _ = check_mac_ips_block(mac, now)
+            is_blk, wait_s, _ = check_login_block(ip, username, now)
             if is_blk:
                 self.send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
@@ -1848,7 +1776,6 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                         self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Không thể cập nhật mật khẩu cho tài khoản này."})
                         return
                 RESET_OTPS.pop(username, None)
-                sync_users_json()
 
             write_audit(username, "patient", ip, "password_reset_success", "forgot_password", HTTPStatus.OK, detail="Patient reset password via email OTP")
             self.send_json(HTTPStatus.OK, {"ok": True, "message": "Đổi mật khẩu thành công. Vui lòng đăng nhập bằng mật khẩu mới."})
@@ -1979,6 +1906,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                         "care_note": care_note,
                         "attending_doctor": attending_doctor,
                     }
+                    sealed = encrypt_fields("medical_records", {"id": record_id}, new_obj)
                     conn.execute(
                         """
                         INSERT INTO medical_records
@@ -1987,12 +1915,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                         """,
                         (
                             record_id,
-                            full_name,
-                            birth_year,
-                            phone,
-                            address,
-                            site,
-                            *(encrypt_phi("medical_records", c, {"id": record_id}, new_obj[c]) for c in PHI_COLUMNS["medical_records"][0]),
+                            *(sealed[c] for c in ("full_name", "birth_year", "phone", "address", "site", "diagnosis", "treatment_plan", "care_note")),
                             attending_doctor,
                             now_iso,
                             sess["username"],
@@ -2095,9 +2018,9 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                             self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Bác sĩ được chọn không tồn tại trong hệ thống."})
                             return
                         if doc_row["department"] and doc_row["department"] != department:
-                            self.send_json(HTTPStatus.BAD_REQUEST, {"error": f"Bác sĩ {doc_row['full_name']} không thuộc khoa {department}."})
+                            self.send_json(HTTPStatus.BAD_REQUEST, {"error": f"Bác sĩ {decrypt_row('users', doc_row)['full_name']} không thuộc khoa {department}."})
                             return
-                        doctor_name = doc_row["full_name"]
+                        doctor_name = decrypt_row("users", doc_row)["full_name"]
 
                     # Kiểm tra giới hạn tối đa 01 lịch khám / 01 ngày cho mỗi tài khoản cá nhân
                     existing = conn.execute(
@@ -2133,7 +2056,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                             sess["user_id"],
                             sess["username"],
                             sess.get("linked_patient_id"),
-                            patient_name,
+                            encrypt_phi("appointments", "patient_name", {"user_id": sess["user_id"], "appointment_date": appointment_date}, patient_name),
                             branch if branch in ("HQ", "Branch") else "HQ",
                             department,
                             doctor_username,
@@ -2225,17 +2148,22 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     if exists:
                         self.send_json(HTTPStatus.CONFLICT, {"error": "Tài khoản đã tồn tại."})
                         return
+                    sealed = encrypt_fields(
+                        "users",
+                        {"username": new_username},
+                        {"full_name": full_name, "birth_year": birth_year, "phone": phone, "address": address, "email": email},
+                    )
                     cur = conn.execute(
                         """
                         INSERT INTO users
                         (username, role, password_salt, password_hash, full_name, department, birth_year, phone, address, linked_patient_id, email, is_active, created_at, updated_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                         """,
-                        (new_username, new_role, salt_hex, hash_hex, full_name, department, birth_year, phone, address, linked_patient_id, email, now_iso, now_iso),
+                        (new_username, new_role, salt_hex, hash_hex, sealed["full_name"], department, sealed["birth_year"], sealed["phone"],
+                         sealed["address"], linked_patient_id, sealed["email"], now_iso, now_iso),
                     )
                     new_uid = cur.lastrowid
                     conn.commit()
-                sync_users_json()
 
             write_audit(
                 sess["username"],
@@ -2299,8 +2227,9 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Hệ thống chưa cấu hình gửi email."})
                 return
 
-            query = "SELECT full_name, email FROM users WHERE role = 'patient' AND is_active = 1"
+            query = "SELECT username, full_name, email FROM users WHERE role = 'patient' AND is_active = 1"
             with sqlite3.connect(DB_PATH, timeout=10) as conn:
+                conn.row_factory = sqlite3.Row
                 if recipient == "all_patients":
                     targets = conn.execute(query).fetchall()
                 else:
@@ -2311,7 +2240,9 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
 
             sent = failed = no_email = 0
             # shortcut: gửi tuần tự ngay trong request, cần hàng đợi khi số bệnh nhân lên tới hàng trăm
-            for full_name, email in targets:
+            for target in targets:
+                patient = decrypt_row("users", target)
+                full_name, email = patient["full_name"], patient["email"]
                 if not email:
                     no_email += 1
                     continue
@@ -2408,19 +2339,22 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             with sqlite3.connect(DB_PATH, timeout=10) as conn:
-                current = conn.execute("SELECT email, password_salt, password_hash FROM users WHERE id = ?", (sess["user_id"],)).fetchone()
-            email = str(data.get("email", current[0])).strip()
+                conn.row_factory = sqlite3.Row
+                current = decrypt_row(
+                    "users",
+                    conn.execute("SELECT username, email, password_salt, password_hash FROM users WHERE id = ?", (sess["user_id"],)).fetchone(),
+                )
+            email = str(data.get("email", current["email"])).strip()
             if email and not EMAIL_PATTERN.match(email):
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Địa chỉ email không hợp lệ."})
                 return
             # Email là nơi nhận OTP, nên đổi email phải xác nhận mật khẩu (chống chiếm tài khoản qua phiên bị bỏ quên)
-            if email != current[0]:
-                mac = self.client_mac()
-                if check_mac_ips_block(mac)[0]:
+            if email != current["email"]:
+                if check_login_block(ip, sess["username"])[0]:
                     self.send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Thiết bị đang bị tạm khoá, vui lòng thử lại sau."})
                     return
-                if not verify_password(str(data.get("current_password", "")), current[1], current[2]):
-                    record_mac_auth_failure(mac, ip, sess["username"])
+                if not verify_password(str(data.get("current_password", "")), current["password_salt"], current["password_hash"]):
+                    record_auth_failure(ip, sess["username"])
                     write_audit(sess["username"], sess["role"], ip, "access_denied", "change_email", HTTPStatus.FORBIDDEN, user_id=sess["user_id"])
                     self.send_json(HTTPStatus.FORBIDDEN, {"error": "Cần nhập đúng mật khẩu hiện tại để đổi email."})
                     return
@@ -2428,18 +2362,19 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
             now_iso = utc_now_iso()
             with LOCK:
                 with sqlite3.connect(DB_PATH, timeout=10) as conn:
+                    values = {"full_name": full_name, "birth_year": birth_year, "phone": phone, "address": address}
+                    sealed = encrypt_fields("users", {"username": current["username"]}, {**values, "email": email})
                     conn.execute(
                         "UPDATE users SET full_name = ?, birth_year = ?, phone = ?, address = ?, email = ?, updated_at = ? WHERE id = ?",
-                        (full_name, birth_year, phone, address, email, now_iso, sess["user_id"]),
+                        (*sealed.values(), now_iso, sess["user_id"]),
                     )
                     if sess.get("linked_patient_id"):
                         conn.execute(
                             "UPDATE medical_records SET full_name = ?, birth_year = ?, phone = ?, address = ? WHERE id = ?",
-                            (full_name, birth_year, phone, address, sess["linked_patient_id"]),
+                            (*encrypt_fields("medical_records", {"id": sess["linked_patient_id"]}, values).values(), sess["linked_patient_id"]),
                         )
                     conn.commit()
                 sess["full_name"] = full_name
-                sync_users_json()
 
             write_audit(
                 sess["username"],
@@ -2511,7 +2446,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                         # Kiểm tra chống trùng lịch cho bác sĩ tại cùng ngày và cùng giờ
                         conflict = conn.execute(
                             """
-                            SELECT id, patient_name FROM appointments
+                            SELECT id, user_id, appointment_date, patient_name FROM appointments
                             WHERE doctor_username = ? AND appointment_date = ? AND appointment_time = ?
                               AND status = 'confirmed' AND id != ?
                             """,
@@ -2521,7 +2456,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                             self.send_json(
                                 HTTPStatus.CONFLICT,
                                 {
-                                    "error": f"Trùng lịch trình: Bạn đã có lịch khám được xác nhận cho bệnh nhân {conflict['patient_name']} vào lúc {appt['appointment_time']} ngày {appt['appointment_date']}."
+                                    "error": f"Trùng lịch trình: Bạn đã có lịch khám được xác nhận cho bệnh nhân {decrypt_row('appointments', conflict)['patient_name']} vào lúc {appt['appointment_time']} ngày {appt['appointment_date']}."
                                 },
                             )
                             return
@@ -2666,6 +2601,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                         "attending_doctor": attending_doctor,
                     }
 
+                    sealed = encrypt_fields("medical_records", {"id": patient_id}, new_obj)
                     conn.execute(
                         """
                         UPDATE medical_records
@@ -2675,12 +2611,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                         WHERE id = ?
                         """,
                         (
-                            full_name,
-                            birth_year,
-                            phone,
-                            address,
-                            site,
-                            *(encrypt_phi("medical_records", c, {"id": patient_id}, new_obj[c]) for c in PHI_COLUMNS["medical_records"][0]),
+                            *(sealed[c] for c in ("full_name", "birth_year", "phone", "address", "site", "diagnosis", "treatment_plan", "care_note")),
                             attending_doctor,
                             now_iso,
                             sess["username"],
@@ -2743,6 +2674,7 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     if not u:
                         self.send_json(HTTPStatus.NOT_FOUND, {"error": "Không tìm thấy tài khoản."})
                         return
+                    u = decrypt_row("users", u)
 
                     new_role = str(data.get("role", u["role"])).strip()
                     if new_role not in VALID_ROLES:
@@ -2772,10 +2704,41 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                         SET role = ?, password_salt = ?, password_hash = ?, full_name = ?, department = ?, linked_patient_id = ?, email = ?, is_active = ?, updated_at = ?
                         WHERE username = ?
                         """,
-                        (new_role, salt_hex, hash_hex, full_name, department, linked_pid, email, is_active, now_iso, target_uname),
+                        (
+                            new_role, salt_hex, hash_hex, encrypt_phi("users", "full_name", u, full_name), department,
+                            linked_pid, encrypt_phi("users", "email", u, email), is_active, now_iso, target_uname,
+                        ),
                     )
                     conn.commit()
-                sync_users_json()
+
+            # Đổi mật khẩu / vai trò / email / hồ sơ liên kết có thể dùng để mượn quyền xem bệnh án: ghi log riêng và báo chủ tài khoản
+            sensitive = [
+                label
+                for label, changed in (
+                    ("mật khẩu", hash_hex != u["password_hash"]),
+                    ("vai trò", new_role != u["role"]),
+                    ("email", email != u["email"]),
+                    ("hồ sơ liên kết", (linked_pid or None) != (u["linked_patient_id"] or None)),
+                )
+                if changed
+            ]
+            if sensitive and target_uname != sess["username"]:
+                write_audit(
+                    sess["username"], sess["role"], ip, "account_sensitive_change", target_uname, HTTPStatus.OK,
+                    user_id=sess["user_id"], detail=f"Admin changed: {', '.join(sensitive)}",
+                )
+                notify_to = u["email"] or email  # ưu tiên địa chỉ cũ để người đổi email không che được
+                if notify_to and mail_enabled():
+                    threading.Thread(
+                        target=send_email,
+                        args=(
+                            notify_to,
+                            "MediCare: Tài khoản của bạn vừa được quản trị viên thay đổi",
+                            f"Tài khoản {target_uname} vừa được đổi: {', '.join(sensitive)}.\n"
+                            "Nếu bạn không yêu cầu, hãy báo ngay cho bộ phận an toàn thông tin.",
+                        ),
+                        daemon=True,
+                    ).start()
 
             write_audit(
                 sess["username"],
@@ -2888,7 +2851,6 @@ class HICPRequestHandler(BaseHTTPRequestHandler):
                     if cur.rowcount == 0:
                         self.send_json(HTTPStatus.NOT_FOUND, {"error": "Không tìm thấy tài khoản."})
                         return
-                sync_users_json()
 
             write_audit(sess["username"], sess["role"], ip, "user_deleted", target_uname, HTTPStatus.OK, user_id=sess["user_id"])
             self.send_json(HTTPStatus.OK, {"ok": True, "deleted_username": target_uname})

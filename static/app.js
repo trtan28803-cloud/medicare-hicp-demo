@@ -850,23 +850,12 @@ async function loadRevisions() {
       b.textContent = r.action;
       actTd.append(b);
       cell(tr, (r.changed_fields || []).join(', '));
-      const diffTd = cell(tr, '');
-      const pre = document.createElement('div');
-      pre.className = 'diff-box';
-      const lines = [];
-      for (const k of (r.changed_fields || [])) {
-        const ov = r.old_values && r.old_values[k] !== undefined ? r.old_values[k] : '∅';
-        const nv = r.new_values && r.new_values[k] !== undefined ? r.new_values[k] : '∅';
-        lines.push(`${k}: "${ov}" ➔ "${nv}"`);
-      }
-      pre.textContent = lines.length ? lines.join('  •  ') : r.diff_summary;
-      diffTd.append(pre);
       $('revisionRows').append(tr);
     }
     if (!rows.length) {
       const tr = document.createElement('tr');
       const td = cell(tr, 'Chưa có lịch sử chỉnh sửa.', 'text-center');
-      td.colSpan = 7;
+      td.colSpan = 6;
       $('revisionRows').append(tr);
     }
     tab('revisionsPanel');

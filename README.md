@@ -9,7 +9,7 @@
 
 ```text
 <thư mục dự án>/          # tên thư mục tuỳ ý (source_code khi giải nén, medicare-hicp-demo khi git clone)
-├── app.py                 # Backend (HTTP server, Auth, RBAC, IDS/IPS theo MAC, OTP, Audit, Lịch hẹn, IoMT, DLP)
+├── app.py                 # Backend (HTTP server, Auth, RBAC, IDS/IPS chống dò mật khẩu, OTP, Audit, Lịch hẹn, IoMT, DLP)
 ├── static/                # Giao diện: index.html, app.js, style.css
 ├── data_vault/users.json  # Tài khoản mẫu; 36 bệnh án giả lập DEMO-001..036 nằm trong app.py
 │                          # (ehr.db và audit.jsonl do app tự tạo khi chạy)
@@ -51,12 +51,12 @@ sudo bash scripts/backup-ehr.sh    # sao lưu CSDL mã hoá vào /var/backups/hi
 | Biến | Mặc định | Ý nghĩa |
 | :-- | :-- | :-- |
 | `HICP_HOST` / `HICP_PORT` | `0.0.0.0` / `80` | Địa chỉ và cổng lắng nghe |
-| `HICP_DATA_DIR` | `/var/lib/hicp-ehr` | Nơi lưu `ehr.db`, `users.json`, `audit.jsonl` |
+| `HICP_DATA_DIR` | `/var/lib/hicp-ehr` | Nơi lưu `ehr.db`, `audit.jsonl` (`users.json` chỉ nạp lần đầu rồi bị xoá) |
 | `HICP_PASS_ADMIN/DOCTOR/NURSE/PATIENT` | xem mục 3 | Mật khẩu khởi tạo (**nên đặt lại khi triển khai thật**) |
 | `HICP_IOMT_KEY`, `HICP_MFA_SECRET`, `REQUIRE_MFA` | khoá mẫu trong mã, `0` | Khoá thiết bị IoMT, bí mật MFA |
-| `TRUST_LOCAL_PROXY` | `0` | `1` khi đứng sau nginx/Cloudflare: tin `X-Forwarded-For`/`CF-Connecting-IP`, bật cờ `Secure` + HSTS |
+| `TRUST_LOCAL_PROXY` | `0` | `1` khi đứng sau nginx/Cloudflare: lấy IP client từ `X-Real-IP` do nginx ghi, bật cờ `Secure` + HSTS |
 | `HICP_TLS_CERT`, `HICP_TLS_KEY` | rỗng | Bật HTTPS trực tiếp trong app |
-| `HICP_PHI_KEY_FILE` | `<DATA_DIR>/phi.key` (tự tạo) | Khoá mã hoá bệnh án. Service dùng `/etc/hicp-ehr/phi.key` |
+| `HICP_PHI_KEY_FILE` | `<DATA_DIR>/phi.key` (tự tạo) | Khoá mã hoá bệnh án và dữ liệu người dùng. Service dùng `/etc/hicp-ehr/phi.key` |
 | `HICP_SMTP_USER`, `HICP_SMTP_PASSWORD` | rỗng | Gmail gửi thư và **Mật khẩu ứng dụng** |
 | `HICP_SMTP_HOST`, `HICP_SMTP_PORT` | `smtp.gmail.com`, `587` | Máy chủ SMTP (STARTTLS) |
 | `HICP_OTP_RESEND_SECONDS` | `60` | Giãn cách giữa hai lần xin OTP |
@@ -75,7 +75,7 @@ sudo bash scripts/backup-ehr.sh    # sao lưu CSDL mã hoá vào /var/backups/hi
 
 | Tài khoản | Vai trò | Mật khẩu mặc định | Quyền hạn |
 | :-- | :-- | :-- | :-- |
-| `admin` | Quản trị | `Admin@Hicp2026!` | Quản lý tài khoản, xem lịch sử sửa (`/api/revisions`), danh sách đen MAC, nhật ký. **Cấm tuyệt đối chạm hồ sơ bệnh án (403, Rule 100517)** |
+| `admin` | Quản trị | `Admin@Hicp2026!` | Quản lý tài khoản, xem siêu dữ liệu lịch sử sửa (`/api/revisions`, không có nội dung), danh sách khoá đăng nhập, nhật ký. **Cấm tuyệt đối chạm hồ sơ bệnh án (403, Rule 100517)** |
 | `doctor`, `doctor_timmach`, `doctor_noitiet`, `doctor_tmh` | Bác sĩ (Nội TQ / Tim mạch / Nội tiết / TMH) | `Doctor@Hicp2026!` | CRUD bệnh án, xuất CSV, xác nhận/báo huỷ lịch hẹn, xem lịch tuần. Không xem lịch sử sửa |
 | `nurse` | Y tá | `Nurse@Hicp2026!` | Chỉ đọc bệnh án và lịch bác sĩ; thêm/sửa/xoá bị 403 (Rule 100518) |
 | `patient` | Bệnh nhân (`DEMO-001`) | `Patient@Hicp2026!` | Xem bệnh án của mình, sửa hồ sơ cá nhân, đặt lịch, tự khôi phục mật khẩu (SĐT `0901000001` + OTP gửi về Gmail đã khai báo) |
@@ -84,7 +84,7 @@ sudo bash scripts/backup-ehr.sh    # sao lưu CSDL mã hoá vào /var/backups/hi
 
 | # | Tính năng | Chi tiết |
 | :-: | :-- | :-- |
-| 1 | IDS/IPS theo MAC | Sai ≥2 lần/5 phút: cảnh báo (Rule 100514). Sai 5 lần/10 phút: khóa thiết bị 300s, tái phạm nhân đôi (Rule 100515). Khóa theo thiết bị chứ không khóa tài khoản, nên bác sĩ vẫn đăng nhập được từ máy khác. MAC không hiển thị trên UI nhưng ghi vào `audit.jsonl` |
+| 1 | IDS/IPS đăng nhập | Cùng IP + tài khoản sai ≥2 lần/5 phút: cảnh báo (Rule 100514). Sai 5 lần/10 phút: khoá cặp đó 300s, tái phạm nhân đôi (Rule 100515). Một IP sai 20 lần trên nhiều tài khoản: khoá cả IP (Rule 100525). Không khoá tài khoản. Không tin MAC hay IP do client tự khai |
 | 2 | Băm mật khẩu | PBKDF2-HMAC-SHA256, 200.000 vòng, so sánh hằng thời gian |
 | 3 | RBAC và cô lập PHI | 4 vai trò, Admin bị chặn khỏi bệnh án |
 | 4 | Y tá chỉ đọc | Mọi ghi vào bệnh án/lịch hẹn bị 403 |
@@ -96,14 +96,15 @@ sudo bash scripts/backup-ehr.sh    # sao lưu CSDL mã hoá vào /var/backups/hi
 | 10 | Chống giả mạo IP | Bỏ qua `X-Real-IP` giả khi `TRUST_LOCAL_PROXY=0` |
 | 11 | DLP | Xuất CSV >2 lần/5 phút bị 429; Suricata bắt DNS Tunneling (SID 1001003) |
 | 12 | IoMT và sao lưu | Cổng `/api/iomt/telemetry` xác thực bằng `X-Medical-Device-Key`; backup AES-256 |
-| 13 | Mã hoá bệnh án | AES-256-GCM cho chẩn đoán, phác đồ, ghi chú, lịch sử sửa và lý do khám (xem mục 4A) |
+| 13 | Mã hoá dữ liệu | AES-256-GCM cho bệnh án, lịch sử sửa, lý do khám và thông tin cá nhân (xem mục 4A) |
+| 14 | Giám sát quyền Admin | Admin đổi mật khẩu, vai trò, email, hồ sơ liên kết của người khác: ghi nhật ký, cảnh báo Rule 100524, gửi email cho chủ tài khoản. Đây là phát hiện, không ngăn được; người có quyền root vẫn đọc được khoá |
 | 14 | Thông báo qua Gmail | Nhắc tái khám, thông báo chung, tự báo khi lịch được xác nhận hoặc huỷ (xem mục 4B) |
 
-Sự kiện ghi ra `audit.jsonl` (JSON Lines) để Wazuh thu thập, ví dụ: `admin_phi_access_blocked`, `rbac_medical_record_violation`, `ids_bruteforce_warning`, `ips_mac_temp_blocked`, `record_save_cooldown_blocked`, `appointment_*`, `password_reset_*`, `iomt_alert`, `dlp_export_blocked`. Mật khẩu không bao giờ được ghi vào log (có kiểm thử).
+Sự kiện ghi ra `audit.jsonl` (JSON Lines) để Wazuh thu thập, ví dụ: `admin_phi_access_blocked`, `rbac_medical_record_violation`, `ids_bruteforce_warning`, `ips_temp_blocked`, `ips_ip_blocked`, `account_sensitive_change`, `record_save_cooldown_blocked`, `appointment_*`, `password_reset_*`, `iomt_alert`, `dlp_export_blocked`. Mật khẩu không bao giờ được ghi vào log (có kiểm thử).
 
-## 4A. Mã hoá bệnh án
+## 4A. Mã hoá dữ liệu lưu trữ
 
-- Được mã hoá trong `ehr.db`: `medical_records` (chẩn đoán, phác đồ, ghi chú), `record_revisions` (giá trị cũ/mới, tóm tắt), `appointments.reason`. Họ tên, SĐT, địa chỉ vẫn lưu dạng rõ.
+- Được mã hoá trong `ehr.db`: `medical_records` (chẩn đoán, phác đồ, ghi chú), `record_revisions` (giá trị cũ/mới, tóm tắt), `appointments` (tên bệnh nhân, lý do khám), và họ tên, năm sinh, SĐT, địa chỉ, email trong `users` và `medical_records`. Tên đăng nhập, vai trò, khoa vẫn để rõ.
 - Mỗi giá trị gắn với đúng bảng, cột và hồ sơ của nó, nên không thể chép bản mã sang hồ sơ khác.
 - Dữ liệu cũ được mã hoá tự động ở lần khởi động đầu. **Sao lưu `ehr.db` trước khi nâng cấp**; sau khi mã hoá, bản app cũ không đọc được.
 - **Khoá `/etc/hicp-ehr/phi.key` phải được sao lưu riêng.** Mất khoá là mất toàn bộ bệnh án. Thiếu khoá hoặc sai khoá thì app từ chối khởi động.
@@ -126,7 +127,7 @@ Không ghi chẩn đoán hay đơn thuốc vào email. Nội dung thư không đ
 
 ## 5. Kiểm thử
 
-`scripts/test-app.py` khởi động server thật trên cổng ngẫu nhiên với dữ liệu tạm, rồi kiểm tra: static file và chống path traversal, RBAC cả 4 vai trò, OTP, đặt lịch (khung giờ, giới hạn, xác nhận/huỷ), cooldown 429, retention 15 ngày, IDS/IPS (cảnh báo, khóa, tái phạm, tài khoản vẫn dùng được từ MAC khác), chống giả IP, IoMT sai khóa, và đủ 16 sự kiện audit cần thiết.
+`scripts/test-app.py` khởi động server thật trên cổng ngẫu nhiên với dữ liệu tạm, rồi kiểm tra: static file và chống path traversal, RBAC cả 4 vai trò, OTP, đặt lịch (khung giờ, giới hạn, xác nhận/huỷ), cooldown 429, retention 15 ngày, IDS/IPS (cảnh báo, khóa, tái phạm, giả header không thoát được, khoá cả IP khi dò nhiều tài khoản), Admin không lấy được nội dung lịch sử, chống giả IP, IoMT sai khóa, và đủ 16 sự kiện audit cần thiết.
 Bản hiện tại còn kiểm tra mã hoá trong file CSDL, từ chối sai khoá, OTP qua email (ghi ra thư mục thử) và phân quyền thông báo. Chưa thử gửi qua Gmail thật.
 
 ## 6. Hạ tầng lab (VMware)
@@ -202,9 +203,9 @@ HQ (tab IPsec): Pass TCP `10.30.10.0/24 → 10.20.10.50:80,443`; Pass UDP 53 t�
 
 ### Wazuh SIEM (trên Ubuntu `10.20.10.50`)
 
-- `scripts/install-ubuntu.sh` chép `deploy/wazuh-lab-rules.xml` thành `local_rules.xml` (Rule 100510–100523) và khai báo `audit.jsonl` + `eve.json` vào `ossec.conf`.
+- `scripts/install-ubuntu.sh` chép `deploy/wazuh-lab-rules.xml` thành `local_rules.xml` (Rule 100510–100525) và khai báo `audit.jsonl` + `eve.json` vào `ossec.conf`.
 - Nếu Suricata chạy trên pfSense: bật Remote Syslog về `10.20.10.50:514/udp` và thêm khối `<remote>` syslog vào `ossec.conf`.
-- Active Response: chép `deploy/wazuh-active-response-ips.sh` thành `/var/ossec/active-response/bin/hicp-ips-block.sh` (`chmod 750`, `chown root:wazuh`), khai báo `<command>` và `<active-response>` cho rule `100515,100516,100522`.
+- Active Response: chép `deploy/wazuh-active-response-ips.sh` thành `/var/ossec/active-response/bin/hicp-ips-block.sh` (`chmod 750`, `chown root:wazuh`), khai báo `<command>` và `<active-response>` cho rule `100525,100516,100522`. Không dùng 100515 để chặn IP vì rule này gồm cả lỗi thao tác nhanh của người dùng hợp lệ.
 - Kiểm tra: dán một dòng `audit.jsonl` vào `/var/ossec/bin/wazuh-logtest` phải khớp Rule `1005xx`.
 
 ### Bản đồ Wazuh Rule
@@ -214,7 +215,9 @@ HQ (tab IPsec): Pass TCP `10.30.10.0/24 → 10.20.10.50:80,443`; Pass UDP 53 t�
 | 100512 | Xuất CSV |
 | 100513 | Đặt lịch ngoài khung giờ |
 | 100514 | IDS: nhiều lần đăng nhập sai (Level 8) |
-| 100515 | IPS khóa MAC / chặn DLP / cooldown / quá giới hạn đặt lịch (Level 11) |
+| 100515 | IPS khoá IP + tài khoản / chặn DLP / cooldown / quá giới hạn đặt lịch (Level 11) |
+| 100524 | Admin đổi mật khẩu, vai trò, email, hồ sơ liên kết của tài khoản khác (Level 10) |
+| 100525 | IPS khoá cả IP do dò mật khẩu (Level 12) |
 | 100516 | Cảnh báo IoMT |
 | 100517 | Admin chạm PHI (Level 10) |
 | 100518 | Vi phạm RBAC (Level 8) |
@@ -229,7 +232,7 @@ HQ (tab IPsec): Pass TCP `10.30.10.0/24 → 10.20.10.50:80,443`; Pass UDP 53 t�
 2. **IDS**: `nmap -sS -p 1-1000 10.20.10.50` cho SID 1001002 (Rule 100521); `curl http://10.20.10.50/demo/ids-probe` cho Rule 100520; `ping -f -c 200 10.20.10.50` cho Rule 100523. Lưu ý: nếu firewall chặn ICMP thì Suricata sau firewall không thấy.
 3. **DLP**: `python3 scripts/dns-lab.py --resolver 10.20.10.50` cho Rule 100522; Doctor xuất CSV 3 lần thì lần 3 bị 429; sai mật khẩu 5 lần từ Branch thì cảnh báo rồi khóa thiết bị, máy khác vẫn đăng nhập được.
 
-**Checklist trước buổi bảo vệ:** `/health` 200; IDS/IPS MAC (401 rồi 429, không lộ MAC); OTP bệnh nhân; Admin bị 403 ở `/api/patients`; Doctor CRUD; Nurse chỉ đọc; đặt lịch pending → confirmed/cancelled; cooldown 429 và retention; DLP/DNS Tunneling; VPN + firewall + HTTPS (`scripts/deploy-domain-https.sh --lab-https`). Minh chứng nên chụp: VMware Virtual Network Editor, `Status > IPsec` Established, `Status > OpenVPN` có `bs.quan`, log `certificate revoked` của `bs.nam`, firewall rules và log, Suricata alert, Wazuh Dashboard Rule 100520–100523, giao diện từng vai trò, và dòng `PASS` của `test-app.py`.
+**Checklist trước buổi bảo vệ:** `/health` 200; IDS/IPS đăng nhập (401 rồi 429); OTP bệnh nhân; Admin bị 403 ở `/api/patients`; Doctor CRUD; Nurse chỉ đọc; đặt lịch pending → confirmed/cancelled; cooldown 429 và retention; DLP/DNS Tunneling; VPN + firewall + HTTPS (`scripts/deploy-domain-https.sh --lab-https`). Minh chứng nên chụp: VMware Virtual Network Editor, `Status > IPsec` Established, `Status > OpenVPN` có `bs.quan`, log `certificate revoked` của `bs.nam`, firewall rules và log, Suricata alert, Wazuh Dashboard Rule 100520–100523, giao diện từng vai trò, và dòng `PASS` của `test-app.py`.
 
 ## 8. HTTPS và tên miền thật
 
@@ -239,4 +242,4 @@ sudo bash scripts/deploy-domain-https.sh --lab-https                       # HTT
 sudo bash scripts/deploy-domain-https.sh --cloudflare-domain <ten-mien> [TUNNEL_TOKEN]   # Cloudflare Tunnel
 ```
 
-Khi đứng sau proxy, đặt `TRUST_LOCAL_PROXY=1`. nginx truyền `X-Client-MAC`, `X-Forwarded-For` tới app (xem `deploy/nginx-https.conf`).
+Khi đứng sau proxy, đặt `TRUST_LOCAL_PROXY=1`. App chỉ tin `X-Real-IP` do nginx ghi đè; `CF-Connecting-IP` chỉ tin khi `HICP_TRUST_CF_IP=1` (chế độ Cloudflare Tunnel). Không triển khai HTTPS thì không cần nginx.

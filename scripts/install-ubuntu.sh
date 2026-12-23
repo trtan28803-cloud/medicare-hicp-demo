@@ -86,7 +86,7 @@ touch "$DATA_DIR/audit.jsonl"
 chown hicp-ehr:hicp-ehr "$DATA_DIR/audit.jsonl"
 chmod 640 "$DATA_DIR/audit.jsonl"
 
-echo "[5/6] Cấp quyền đọc log cho Wazuh SIEM và cập nhật bộ Rule 100510-100523..."
+echo "[5/6] Cấp quyền đọc log cho Wazuh SIEM và cập nhật bộ Rule 100510-100525..."
 if id wazuh >/dev/null 2>&1; then
   usermod -aG hicp-ehr wazuh 2>/dev/null || true
   setfacl -m u:wazuh:r "$DATA_DIR/audit.jsonl" 2>/dev/null || true

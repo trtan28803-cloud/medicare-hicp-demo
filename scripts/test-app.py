@@ -47,6 +47,7 @@ with tempfile.TemporaryDirectory(**CLEANUP) as tmp:
         TRUST_LOCAL_PROXY="0",
         HICP_SAVE_COOLDOWN_SECONDS="2",
         HICP_IPS_BASE_BLOCK="2",
+        HICP_IPS_IP_THRESHOLD="20",
         HICP_PASS_ADMIN=password,
         HICP_PASS_DOCTOR=password,
         HICP_PASS_NURSE=password,
@@ -395,14 +396,21 @@ with tempfile.TemporaryDirectory(**CLEANUP) as tmp:
             for table, column in (
                 ("medical_records", "diagnosis"), ("medical_records", "treatment_plan"), ("medical_records", "care_note"),
                 ("record_revisions", "old_values_json"), ("record_revisions", "new_values_json"), ("record_revisions", "diff_summary"),
-                ("appointments", "reason"),
+                ("appointments", "reason"), ("appointments", "patient_name"),
+                ("medical_records", "full_name"), ("medical_records", "phone"), ("medical_records", "address"), ("medical_records", "birth_year"),
+                ("users", "full_name"), ("users", "birth_year"),
             ):
                 values = [r[0] for r in conn.execute(f"SELECT {column} FROM {table}")]
-                assert values and all(v.startswith("enc:v1:") for v in values), f"Plaintext in {table}.{column}"
+                assert any(values) and all(v in (None, "") or str(v).startswith("enc:v1:") for v in values), f"Plaintext in {table}.{column}"
+            for column in ("phone", "address", "email"):
+                assert all(v == "" or v.startswith("enc:v1:") for (v,) in conn.execute(f"SELECT {column} FROM users")), column
         raw_db = db_file.read_bytes()
-        for secret_text in ("Amlodipin", "Tái khám huyết áp định kỳ", "Đã điều chỉnh thuốc", "Hạ sốt, bù nước"):
+        for secret_text in ("Amlodipin", "Tái khám huyết áp định kỳ", "Đã điều chỉnh thuốc", "Hạ sốt, bù nước",
+                            "Nguyễn An", "Trần Bình", "0988777666", "0901000002", "benhnhan.test@gmail.com"):
             assert secret_text.encode("utf-8") not in raw_db, f"Plaintext left in database file: {secret_text}"
         assert "Đã điều chỉnh thuốc".encode("utf-8") in request("/api/export", cookie=doc_cookie)[1]
+
+        assert not (data_dir / "users.json").exists(), "users.json must not keep plaintext user data"
 
         # 8. Kiểm tra Chính sách Lưu trữ Lịch sử Chỉnh sửa 15 ngày / 2 lần gần nhất (Retention Policy)
         now_ts = time.time()
@@ -420,6 +428,22 @@ with tempfile.TemporaryDirectory(**CLEANUP) as tmp:
         st, revs_5, _ = request("/api/patients/DEMO-005/revisions", cookie=admin_cookie)
         assert st == 200 and len(revs_5) == 5, f"Expected all 5 revisions within 15 days to be kept, got {len(revs_5)}"
 
+        st, all_revs, _ = request("/api/revisions", cookie=admin_cookie)
+        assert st == 200 and all_revs
+        assert not any(k in r for r in all_revs for k in ("old_values", "new_values", "old_values_json", "new_values_json", "diff_summary"))
+        leaked = json.dumps(all_revs, ensure_ascii=False)
+        assert not any(s in leaked for s in ("Đã điều chỉnh thuốc", "Hạ sốt", "Tăng huyết áp", "enc:v1:"))
+        assert request("/api/patients/DEMO-005/revisions", cookie=admin_cookie)[1][0]["changed_fields"] == ["diagnosis"]
+
+        # Admin đổi mật khẩu người khác: có nhật ký riêng và thư báo cho chủ tài khoản
+        before = len(outbox())
+        assert request("/api/users/patient", "PUT", {"password": new_pat_pw + "x"}, admin_cookie, admin_csrf)[0] == 200
+        for _ in range(100):
+            if len(outbox()) > before:
+                break
+            time.sleep(0.05)
+        assert "quản trị viên thay đổi" in outbox()[-1][1]
+
         with sqlite3.connect(db_file) as conn:
             conn.execute("DELETE FROM record_revisions WHERE record_id = 'DEMO-006'")
             for days_ago in (20, 25, 30, 35):
@@ -432,87 +456,41 @@ with tempfile.TemporaryDirectory(**CLEANUP) as tmp:
         st, revs_old, _ = request("/api/patients/DEMO-006/revisions", cookie=admin_cookie)
         assert st == 200 and len(revs_old) == 2, f"Expected only 2 most recent revisions kept when >15 days old, got {len(revs_old)}"
 
-        # 8B. Kiểm tra Tính năng IDS (từ 2 lần sai / 5 phút) & IPS Khóa Thiết bị (5 lần sai / 10 phút + Lũy tiến tái phạm + Ẩn địa chỉ MAC trên UI nhưng giữ nguyên trên Wazuh SIEM)
-        attacker_mac = "AA:BB:CC:DD:EE:99"
-        legit_mac = "11:22:33:44:55:66"
+        # 8B. IDS/IPS: khoá theo (IP + tài khoản) và theo IP; header do client tự đặt không có tác dụng
+        def bad_login(username, n, **extra):
+            headers = {"X-Client-MAC": f"AA:BB:CC:DD:EE:{n:02X}", "X-Forwarded-For": f"9.9.9.{n}",
+                       "X-Real-IP": f"8.8.8.{n}", "CF-Connecting-IP": f"7.7.7.{n}"}
+            return request("/api/login", "POST", {"username": username, "password": extra.get("pw", f"Wrong_{n}")}, headers=headers)
 
-        # Lần sai 1 từ thiết bị attacker_mac: Báo lỗi 401 thông thường, không lộ MAC
-        st_f1, res_f1, _ = request(
-            "/api/login",
-            "POST",
-            {"username": "doctor", "password": "WrongPass_1"},
-            headers={"X-Client-MAC": attacker_mac},
-        )
-        assert st_f1 == 401 and not res_f1.get("ids_warning") and not res_f1.get("ips_blocked")
-        assert res_f1["error"] == "Sai tên đăng nhập hoặc mật khẩu."
-        assert "MAC" not in json.dumps(res_f1, ensure_ascii=False) and attacker_mac not in json.dumps(res_f1, ensure_ascii=False)
-
-        # Lần sai 2, 3, 4 (từ 2 lần đăng nhập sai trong 5 phút): Hiển thị đúng câu cảnh báo và kích hoạt ids_bruteforce_warning cho Wazuh, tuyệt đối không lộ MAC trên UI
+        st, res, _ = bad_login("doctor", 1)
+        assert st == 401 and not res.get("ids_warning") and res["error"] == "Sai tên đăng nhập hoặc mật khẩu."
         for i in range(2, 5):
-            st_f, res_f, _ = request(
-                "/api/login",
-                "POST",
-                {"username": "doctor", "password": f"WrongPass_{i}"},
-                headers={"X-Client-MAC": attacker_mac},
-            )
-            assert st_f == 401 and res_f.get("ids_warning") is True, f"Expected IDS warning on attempt {i}, got {res_f}"
-            assert res_f["error"] == "Nhập sai mật khẩu 5 lần thiết bị sẽ bị tạm khoá đăng nhập", f"Unexpected message: {res_f}"
-            assert "MAC" not in json.dumps(res_f, ensure_ascii=False) and attacker_mac not in json.dumps(res_f, ensure_ascii=False)
+            st, res, _ = bad_login("doctor", i)
+            assert st == 401 and res.get("ids_warning") is True, (i, res)
+        st, res, _ = bad_login("doctor", 5)
+        assert st == 429 and res["ips_blocked"] and res["strike_count"] == 1, res
+        first_block = res["block_duration"]
+        # Đổi header hay gửi đúng mật khẩu vẫn bị chặn
+        assert bad_login("doctor", 6, pw=password)[0] == 429
+        # Chỉ cặp (IP, doctor) bị khoá, tài khoản khác cùng IP vẫn vào được
+        login("nurse")
 
-        # Lần sai thứ 5 (đủ 5 lần trong vòng 10 phút): Kích hoạt IPS khóa thiết bị attacker_mac (HTTP 429, strike_count = 1), hiển thị câu thông báo gọn không lộ MAC
-        st_ips1, res_ips1, _ = request(
-            "/api/login",
-            "POST",
-            {"username": "doctor", "password": "WrongPass_5"},
-            headers={"X-Client-MAC": attacker_mac},
-        )
-        assert st_ips1 == 429 and res_ips1.get("ips_blocked") is True and res_ips1.get("strike_count") == 1
-        first_block_dur = res_ips1["block_duration"]
-        assert res_ips1["error"] == f"Thiết bị bị tạm khoá {first_block_dur} giây, vẫn có thể thực hiện đăng nhập trên thiết bị khác"
-        assert "MAC" not in json.dumps(res_ips1, ensure_ascii=False) and attacker_mac not in json.dumps(res_ips1, ensure_ascii=False)
-
-        # Khi attacker_mac đang bị khóa, kể cả gửi đúng mật khẩu từ attacker_mac cũng bị chặn ngay lập tức (HTTP 429) với thông báo chuẩn không lộ MAC
-        st_throttled, res_throttled, _ = request(
-            "/api/login",
-            "POST",
-            {"username": "doctor", "password": password},
-            headers={"X-Client-MAC": attacker_mac},
-        )
-        assert st_throttled == 429
-        assert res_throttled["error"].startswith("Thiết bị bị tạm khoá ") and res_throttled["error"].endswith(" giây, vẫn có thể thực hiện đăng nhập trên thiết bị khác")
-        assert "MAC" not in json.dumps(res_throttled, ensure_ascii=False) and attacker_mac not in json.dumps(res_throttled, ensure_ascii=False)
-
-        # NHƯNG tài khoản "doctor" KHÔNG bị khóa! Bác sĩ đăng nhập từ thiết bị hợp lệ khác (legit_mac) vẫn thành công 200 OK!
-        st_legit, res_legit, _ = request(
-            "/api/login",
-            "POST",
-            {"username": "doctor", "password": password},
-            headers={"X-Client-MAC": legit_mac},
-        )
-        assert st_legit == 200 and res_legit["username"] == "doctor"
-
-        # Kiểm tra TÁI PHẠM trong 10 phút kế tiếp: Đợi hết thời gian khóa lần 1 (2.1s trong môi trường test), attacker_mac lại nhập sai 5 lần -> Thời gian khóa tăng gấp đôi (strike_count = 2)!
         time.sleep(2.2)
         for i in range(1, 5):
-            assert request(
-                "/api/login",
-                "POST",
-                {"username": "doctor", "password": f"RecidivismWrong_{i}"},
-                headers={"X-Client-MAC": attacker_mac},
-            )[0] == 401
-        st_ips2, res_ips2, _ = request(
-            "/api/login",
-            "POST",
-            {"username": "doctor", "password": "RecidivismWrong_5"},
-            headers={"X-Client-MAC": attacker_mac},
-        )
-        assert st_ips2 == 429 and res_ips2.get("strike_count") == 2 and res_ips2["block_duration"] == first_block_dur * 2
-        assert res_ips2["error"] == f"Thiết bị bị tạm khoá {res_ips2['block_duration']} giây, vẫn có thể thực hiện đăng nhập trên thiết bị khác"
-        assert "MAC" not in json.dumps(res_ips2, ensure_ascii=False)
+            assert bad_login("doctor", i)[0] == 401
+        st, res, _ = bad_login("doctor", 5)
+        assert st == 429 and res["strike_count"] == 2 and res["block_duration"] == first_block * 2, res
 
-        # Admin kiểm tra danh sách đen MAC qua API /api/mac-blacklist
-        st_bl, bl_list, _ = request("/api/mac-blacklist", cookie=admin_cookie)
-        assert st_bl == 200 and any(item["mac_address"] == attacker_mac and item["strike_count"] == 2 for item in bl_list)
+        # Dò nhiều tài khoản từ một IP: đủ 20 lần sai thì khoá cả IP, kể cả đăng nhập thành công xen giữa
+        for i in range(30):
+            st = bad_login(f"user{i}", i)[0]
+            if st == 429:
+                break
+        assert st == 429, "IP-wide block never triggered"
+        assert request("/api/login", "POST", {"username": "nurse", "password": password})[0] == 429
+        st_bl, bl_list, _ = request("/api/login-blocks", cookie=admin_cookie)
+        assert st_bl == 200 and {b["block_key"] for b in bl_list} >= {"127.0.0.1", "127.0.0.1|doctor"}
+        assert request("/api/login-blocks", cookie=doc_cookie)[0] == 403
 
         # 9. Kiểm tra Chống giả mạo IP, IDS Probe, IoMT Gateway & Wazuh JSONL Audit Integrity
         assert request("/api/me", cookie=doc_cookie, headers={"X-Real-IP": "8.8.8.8"})[1]["source_ip"] == "127.0.0.1"
@@ -526,7 +504,9 @@ with tempfile.TemporaryDirectory(**CLEANUP) as tmp:
             "rbac_medical_record_violation",
             "record_save_cooldown_blocked",
             "ids_bruteforce_warning",
-            "ips_mac_temp_blocked",
+            "ips_temp_blocked",
+            "ips_ip_blocked",
+            "account_sensitive_change",
             "login_throttled",
             "password_reset_otp_sent",
             "password_reset_success",
@@ -543,6 +523,11 @@ with tempfile.TemporaryDirectory(**CLEANUP) as tmp:
         assert not any(password in json.dumps(x) for x in lines), "Password leaked into audit.jsonl!"
 
         # 10. Khởi động lại vẫn đọc được dữ liệu (gồm dòng bản rõ vừa chèn được mã hoá bổ sung); sai khoá thì từ chối chạy
+        process.terminate()
+        process.wait(timeout=5)
+        process = start_server()
+        with sqlite3.connect(db_file) as conn:
+            conn.execute("DELETE FROM login_blocks")
         process.terminate()
         process.wait(timeout=5)
         process = start_server()

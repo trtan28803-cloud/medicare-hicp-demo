@@ -197,7 +197,7 @@ server {
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header CF-Connecting-IP \$http_cf_connecting_ip;
-        proxy_set_header X-Client-MAC \$http_x_client_mac;
+        proxy_set_header X-Client-MAC "";
     }
 }
 
@@ -309,7 +309,7 @@ EOF
 rollback_to_http() {
   echo "[*] Đang khôi phục về chế độ HTTP cổng 80 trực tiếp..."
   systemctl stop nginx 2>/dev/null || true
-  rm -f "$NGINX_SITE_ENABLED"
+  rm -f "$NGINX_SITE_ENABLED" "$SYSTEMD_UNIT.d/cloudflare.conf"
   sed "s|/opt/hicp-ehr|$PROJECT_DIR|g" "$PROJECT_DIR/deploy/hicp-ehr.service" > "$SYSTEMD_UNIT"
   chmod 644 "$SYSTEMD_UNIT"
   systemctl daemon-reload
@@ -346,6 +346,9 @@ case "$MODE" in
     fi
     move_wazuh_dashboard_to_5601
     configure_backend_proxy_mode
+    mkdir -p "$SYSTEMD_UNIT.d"
+    printf '[Service]\nEnvironment="HICP_TRUST_CF_IP=1"\n' > "$SYSTEMD_UNIT.d/cloudflare.conf"
+    systemctl daemon-reload && systemctl restart hicp-ehr
     generate_self_signed_tls "$DOMAIN"
     configure_nginx_reverse_proxy "$DOMAIN"
     setup_cloudflare_tunnel "$DOMAIN" "$CF_TOKEN"
